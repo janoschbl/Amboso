@@ -1,0 +1,1913 @@
+//! A pull request or issue tab: conversation, changed files, commits.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::text::{RangeHighlight, TextViewState};
+use gpui_kit::component::{Disableable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use super::suggest::Composer;
+use super::{
+    AskT3, RunT3, avatar, empty, error_line, icon, markdown, mention_mark, menu_icon, message_menu, meta,
+    meta_box, state_look, subject_menu, text_tab,
+};
+use crate::api::{
+    Client, Commit, Details, Event, Kind, LineRef, Message, ReviewComment, SignedOut, Spot, State, Subject,
+    User,
+};
+use crate::diff::{self, Change, File, FileChange};
+use crate::i18n::{ago, t};
+use crate::markdown::{mention_ranges, mentions, prepare};
+use crate::theme::{self, MONO_FONT, c, ca, p};
+
+/// Where a freshly opened tab lands.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Jump {
+    Top,
+    Comment(i64),
+    /// The newest thing somebody else did. The server's notifications only name the newest plain
+    /// comment, which is an old one when the news is a review, a merge or a push.
+    News,
+    End,
+}
+
+pub enum IssueEvent {
+    /// Title or state are known or have changed.
+    Subject(Subject),
+    SignedOut,
+    /// Something changed on the server that lists and notifications show.
+    Changed,
+}
+
+impl EventEmitter<IssueEvent> for IssueView {}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Conversation,
+    Files,
+    Commits,
+}
+
+struct Inline {
+    comment: ReviewComment,
+    mention: bool,
+    text: Entity<TextViewState>,
+}
+
+impl Inline {
+    fn message(&self) -> Message {
+        let comment = &self.comment;
+        let line = comment.position.max(comment.original_position);
+        Message {
+            id: comment.id,
+            login: comment.user.login.clone(),
+            text: format!("{}:{line}\n{}", comment.path, comment.body),
+        }
+    }
+}
+
+enum RowKind {
+    /// The description, a comment, or the text of a review.
+    Speech,
+    /// One line about something that happened.
+    Note { icon: &'static str, color: u32 },
+}
+
+struct Row {
+    id: i64,
+    kind: RowKind,
+    user: User,
+    /// What the user did, after the name.
+    action: String,
+    time: chrono::DateTime<chrono::Utc>,
+    text: Option<Entity<TextViewState>>,
+    source: String,
+    /// Names you, in the text or in a comment on the code.
+    mention: bool,
+    inline: Vec<Inline>,
+}
+
+impl Row {
+    /// With the comments on the code, because a review often consists of nothing else.
+    fn message(&self) -> Message {
+        let mut parts = vec![self.source.trim().to_owned()];
+        parts.extend(self.inline.iter().map(|inline| inline.message().text));
+        parts.retain(|part| !part.is_empty());
+        Message { id: self.id, login: self.user.login.clone(), text: parts.join("\n\n") }
+    }
+}
+
+/// Everything about a row that can change its height.
+#[derive(PartialEq)]
+struct Look {
+    id: i64,
+    action: String,
+    source: String,
+    inline: Vec<(i64, String)>,
+}
+
+impl Row {
+    fn look(&self) -> Look {
+        Look {
+            id: self.id,
+            action: self.action.clone(),
+            source: self.source.clone(),
+            inline: self.inline.iter().map(|one| (one.comment.id, one.comment.body.clone())).collect(),
+        }
+    }
+}
+
+/// Tell a list what changed, leaving the equal start and end alone. Returns the first new row when
+/// rows were added.
+fn update_list<T: PartialEq>(list: &ListState, old: &[T], new: &[T]) -> Option<usize> {
+    let (start, old_end, new_end) = differing(old, new);
+    if old_end - start == new_end - start {
+        if start < old_end {
+            list.remeasure_items(start..old_end);
+        }
+        return None;
+    }
+    list.splice(start..old_end, new_end - start);
+    (new.len() > old.len()).then_some(start)
+}
+
+/// `old[start..old_end]` became `new[start..new_end]`.
+fn differing<T: PartialEq>(old: &[T], new: &[T]) -> (usize, usize, usize) {
+    let start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let end = old[start..].iter().rev().zip(new[start..].iter().rev()).take_while(|(a, b)| a == b).count();
+    (start, old.len() - end, new.len() - end)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DiffRow {
+    File(usize),
+    Hunk(usize, usize),
+    Line(usize, usize, usize),
+    /// Index into `threads`.
+    Thread(usize),
+    Compose,
+    Note(usize),
+}
+
+struct Thread {
+    line: LineRef,
+    comments: Vec<Inline>,
+}
+
+struct Files {
+    files: Vec<File>,
+    collapsed: HashSet<usize>,
+    threads: Vec<Thread>,
+    rows: Vec<DiffRow>,
+}
+
+pub struct IssueView {
+    client: Arc<Client>,
+    pub subject: Subject,
+    me: String,
+    page: Page,
+    details: Option<Details>,
+    error: Option<SharedString>,
+    load: Option<Task<()>>,
+    jump: Option<Jump>,
+    highlight: Option<i64>,
+    rows: Vec<Row>,
+    list: ListState,
+    files: Option<Result<Files, SharedString>>,
+    files_load: Option<Task<()>>,
+    /// Something was pushed while a comment on a line was being written.
+    files_stale: bool,
+    diff_list: ListState,
+    commits: Option<Result<Vec<Commit>, SharedString>>,
+    commits_load: Option<Task<()>>,
+    composer: Entity<TextareaState>,
+    /// `composer` with its suggestions.
+    field: Entity<Composer>,
+    /// The line a new review comment is written for.
+    line: Option<LineRef>,
+    line_composer: Entity<TextareaState>,
+    line_field: Entity<Composer>,
+    sending: bool,
+    send_error: Option<SharedString>,
+    merging: bool,
+    /// The commit that was newest when the merge was asked for.
+    merge_head: String,
+    merge_style: Option<&'static str>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl IssueView {
+    pub fn new(
+        client: Arc<Client>,
+        subject: Subject,
+        me: String,
+        jump: Jump,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let composer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 12)
+                .placeholder(t("Kommentar schreiben", "Write a comment"))
+        });
+        let line_composer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 12)
+                .placeholder(t("Kommentar zu dieser Zeile", "Comment on this line"))
+        });
+        let _subscriptions = vec![
+            cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { secondary: true, .. }) {
+                    this.send(Send::Comment, window, cx);
+                }
+            }),
+            cx.subscribe_in(&line_composer, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { secondary: true, .. }) {
+                    this.send(Send::Line, window, cx);
+                }
+            }),
+        ];
+        let mut field = |input: &Entity<TextareaState>, above: bool| {
+            let (client, repo, me, input) = (client.clone(), subject.repo.clone(), me.clone(), input.clone());
+            cx.new(|cx| Composer::new(client, repo, me, input, above, cx))
+        };
+        let (field, line_field) = (field(&composer, true), field(&line_composer, false));
+        let mut this = Self {
+            client,
+            subject,
+            me,
+            page: Page::Conversation,
+            details: None,
+            error: None,
+            load: None,
+            jump: Some(jump),
+            highlight: None,
+            rows: Vec::new(),
+            list: ListState::new(0, ListAlignment::Top, px(800.)),
+            files: None,
+            files_load: None,
+            files_stale: false,
+            diff_list: ListState::new(0, ListAlignment::Top, px(600.)),
+            commits: None,
+            commits_load: None,
+            composer,
+            field,
+            line: None,
+            line_composer,
+            line_field,
+            sending: false,
+            send_error: None,
+            merging: false,
+            merge_head: String::new(),
+            merge_style: None,
+            _subscriptions,
+        };
+        this.refresh(cx);
+        this
+    }
+
+    /// The colours of the code belong to the theme it was read with.
+    pub fn theme_changed(&mut self, cx: &mut Context<Self>) {
+        self.files = None;
+        if self.page == Page::Files {
+            self.load_files(cx);
+        }
+        cx.notify();
+    }
+
+    /// Go to a comment in a tab that already exists, with the newest data.
+    pub fn jump_to(&mut self, jump: Jump, cx: &mut Context<Self>) {
+        self.jump = Some(jump);
+        self.page = Page::Conversation;
+        self.refresh(cx);
+        cx.notify();
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let (client, repo, number) = (self.client.clone(), self.subject.repo.clone(), self.subject.number);
+        let job = cx.background_executor().spawn(async move { client.details(&repo, number) });
+        self.load = Some(cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.load = None;
+                match result {
+                    Ok(details) => this.show(details, cx),
+                    Err(error) => {
+                        if error.is::<SignedOut>() {
+                            cx.emit(IssueEvent::SignedOut);
+                        }
+                        this.error = Some(format!("{error:#}").into());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub fn loading(&self) -> bool {
+        self.load.is_some()
+    }
+
+    /// Take over what happened on the server without being asked. `full` reads everything even if
+    /// the cheap look would see no difference, because an edited comment does not show there.
+    pub fn watch(&mut self, full: bool, cx: &mut Context<Self>) {
+        let Some(seen) = self.details.clone().filter(|_| self.load.is_none() && !self.sending) else {
+            return;
+        };
+        let (client, repo) = (self.client.clone(), self.subject.repo.clone());
+        let job = cx.background_executor().spawn(async move {
+            if !full && !client.changed(&repo, &seen)? {
+                return Ok(None);
+            }
+            client.details(&repo, seen.issue.number).map(Some)
+        });
+        self.load = Some(cx.spawn(async move |this, cx| {
+            let result: anyhow::Result<Option<Details>> = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.load = None;
+                match result {
+                    // Nothing on screen moves unless something really is different.
+                    Ok(Some(details)) if this.details.as_ref() != Some(&details) => {
+                        this.show(details, cx);
+                        cx.emit(IssueEvent::Changed);
+                        cx.notify();
+                    }
+                    Err(error) if error.is::<SignedOut>() => cx.emit(IssueEvent::SignedOut),
+                    // The next look tries again, the shell says when the server is gone.
+                    _ => {}
+                }
+            });
+        }));
+    }
+
+    fn show(&mut self, details: Details, cx: &mut Context<Self>) {
+        self.error = None;
+        let subject = details.issue.subject(&self.subject.repo);
+        if subject != self.subject {
+            self.subject = subject.clone();
+        }
+        cx.emit(IssueEvent::Subject(subject));
+
+        let head = |details: &Details| details.pull.as_ref().map(|pull| pull.head.sha.clone());
+        let pushed = self.details.as_ref().is_some_and(|old| head(old) != head(&details));
+
+        // Somebody who is at the end wants to see what comes next.
+        let at_end = self.at_end();
+        let old = std::mem::take(&mut self.rows);
+        let old_looks: Vec<Look> = old.iter().map(Row::look).collect();
+        self.rows = build_rows(&details, &self.client, &self.subject.repo, &self.me, old, cx);
+        let looks: Vec<Look> = self.rows.iter().map(Row::look).collect();
+        // Only what differs is measured again, so the reading position stays where it is.
+        let added = update_list(&self.list, &old_looks, &looks);
+        // Who spoke last is the most likely one to be answered.
+        let mut near: Vec<User> = Vec::new();
+        let said = self.rows.iter().rev().flat_map(|row| {
+            row.inline.iter().map(|inline| &inline.comment.user).chain(std::iter::once(&row.user))
+        });
+        for user in said {
+            if !near.iter().any(|other| other.login == user.login) {
+                near.push(user.clone());
+            }
+        }
+        for field in [&self.field, &self.line_field] {
+            field.update(cx, |field, _| field.set_near(near.clone()));
+        }
+        self.details = Some(details);
+
+        match self.jump.take() {
+            Some(Jump::Comment(id)) => match self.row_of(id) {
+                Some(index) => self.go_to_row(index),
+                // Deleted by now, or something the history leaves out.
+                None => self.go_to_row(self.news_row()),
+            },
+            Some(Jump::News) => self.go_to_row(self.news_row()),
+            Some(Jump::End) => self.go_to_row(self.rows.len().saturating_sub(1)),
+            Some(Jump::Top) => {}
+            None => {
+                if let Some(first) = added.filter(|_| at_end) {
+                    self.go_to_row(first);
+                }
+            }
+        }
+
+        if pushed {
+            self.files_stale = true;
+            if self.page != Page::Commits {
+                self.commits = None;
+            }
+        }
+        if self.files.as_ref().is_some_and(Result::is_err) {
+            self.files = None;
+        }
+        match self.page {
+            Page::Files if self.files.is_none() => self.load_files(cx),
+            Page::Commits if pushed || self.commits.is_none() => self.load_commits(cx),
+            _ => self.rebuild_diff(cx),
+        }
+        self.reload_stale_files(cx);
+    }
+
+    /// The old diff stays on screen until the new one is there. It does not change under a comment
+    /// that is being written, because its line numbers belong to the old one.
+    fn reload_stale_files(&mut self, cx: &mut Context<Self>) {
+        if !self.files_stale || self.line.is_some() {
+            return;
+        }
+        self.files_stale = false;
+        if self.page == Page::Files {
+            self.load_files(cx);
+        } else {
+            self.files = None;
+        }
+    }
+
+    /// Whether the newest entry is on screen.
+    fn at_end(&self) -> bool {
+        let Some(last) = self.list.item_count().checked_sub(1) else { return false };
+        let view = self.list.viewport_bounds();
+        self.list.bounds_for_item(last).is_some_and(|item| item.bottom() <= view.bottom() + px(24.))
+    }
+
+    /// Comments inside a review have ids of their own but no row of their own.
+    fn row_of(&self, id: i64) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|row| row.id == id || row.inline.iter().any(|inline| inline.comment.id == id))
+    }
+
+    fn news_row(&self) -> usize {
+        let others = || self.rows.iter().enumerate().rev().filter(|(_, row)| row.user.login != self.me);
+        let Some((last, newest)) = others().next() else { return self.rows.len().saturating_sub(1) };
+        // Closing, labels and the like often come together with a text, and the text matters more.
+        others()
+            .take_while(|(_, row)| newest.time - row.time < chrono::Duration::minutes(2))
+            .find(|(_, row)| row.text.is_some() || !row.inline.is_empty())
+            .map_or(last, |(index, _)| index)
+    }
+
+    fn go_to_row(&mut self, index: usize) {
+        self.highlight = self.rows.get(index).map(|row| row.id);
+        // A little of the entry before stays visible, so the place in the conversation is clear.
+        let offset = if index == 0 { px(0.) } else { px(-28.) };
+        self.list.scroll_to(ListOffset { item_ix: index, offset_in_item: px(0.) });
+        self.list.scroll_by(offset);
+    }
+
+    fn turn_to(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = page;
+        match page {
+            Page::Files if self.files.is_none() => self.load_files(cx),
+            Page::Commits if self.commits.is_none() => self.load_commits(cx),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn load_files(&mut self, cx: &mut Context<Self>) {
+        let (client, repo, number) = (self.client.clone(), self.subject.repo.clone(), self.subject.number);
+        let theme = theme::highlight_theme();
+        let job = cx.background_executor().spawn(async move {
+            let mut files = diff::parse(&client.diff(&repo, number)?);
+            diff::shorten(&mut files);
+            anyhow::Ok(files)
+        });
+        self.files_load = Some(cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                // What was opened or closed by hand stays that way after a push.
+                let before: HashMap<String, bool> = match &this.files {
+                    Some(Ok(state)) => state
+                        .files
+                        .iter()
+                        .enumerate()
+                        .map(|(index, file)| (file.path.clone(), state.collapsed.contains(&index)))
+                        .collect(),
+                    _ => HashMap::new(),
+                };
+                this.files = Some(match result {
+                    Ok(files) => {
+                        // Lock files and generated code hide what matters.
+                        let collapsed = files
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, file)| {
+                                before.get(&file.path).copied().unwrap_or_else(|| {
+                                    file.added + file.removed > 1500 || is_lock_file(&file.path)
+                                })
+                            })
+                            .map(|(index, _)| index)
+                            .collect();
+                        Ok(Files { files, collapsed, threads: Vec::new(), rows: Vec::new() })
+                    }
+                    Err(error) => Err(format!("{error:#}").into()),
+                });
+                this.rebuild_diff(cx);
+                cx.notify();
+            });
+            // Reading can start before the colours are there.
+            let Ok(Some(mut files)) = this.read_with(cx, |this, _| match &this.files {
+                Some(Ok(state)) => Some(state.files.clone()),
+                _ => None,
+            }) else {
+                return;
+            };
+            let coloured = cx.background_executor().spawn(async move {
+                diff::highlight(&mut files, &theme);
+                files
+            });
+            let files = coloured.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(Ok(state)) = &mut this.files {
+                    state.files = files;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn load_commits(&mut self, cx: &mut Context<Self>) {
+        let (client, repo, number) = (self.client.clone(), self.subject.repo.clone(), self.subject.number);
+        let job = cx.background_executor().spawn(async move { client.commits(&repo, number) });
+        self.commits_load = Some(cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.commits = Some(result.map_err(|error| format!("{error:#}").into()));
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Put files, lines, review threads and the open composer into one flat list.
+    fn rebuild_diff(&mut self, cx: &mut Context<Self>) {
+        let (Some(Ok(state)), Some(details)) = (&mut self.files, &self.details) else { return };
+        let mut old: HashMap<i64, Inline> = std::mem::take(&mut state.threads)
+            .into_iter()
+            .flat_map(|thread| thread.comments)
+            .map(|inline| (inline.comment.id, inline))
+            .collect();
+        let mut threads: Vec<Thread> = Vec::new();
+        for comment in &details.review_comments {
+            let line = LineRef {
+                path: comment.path.clone(),
+                new: comment.position,
+                old: if comment.position == 0 { comment.original_position } else { 0 },
+            };
+            let mention = mentions(&comment.body, &self.me);
+            let text = match old.remove(&comment.id).filter(|inline| inline.comment.body == comment.body) {
+                Some(inline) => inline.text,
+                None => speech(&comment.body, &self.client.base, &self.subject.repo, &self.me, cx),
+            };
+            let inline = Inline { comment: comment.clone(), mention, text };
+            match threads.iter_mut().find(|thread| thread.line == line) {
+                Some(thread) => thread.comments.push(inline),
+                None => threads.push(Thread { line, comments: vec![inline] }),
+            }
+        }
+        state.threads = threads;
+        let rows = diff_rows(state, self.line.as_ref());
+        // Freshly read files have no rows yet, and the same numbers may mean other lines.
+        if state.rows.is_empty() {
+            let before = self.diff_list.logical_scroll_top();
+            self.diff_list.reset(rows.len());
+            self.diff_list.scroll_to(before);
+        } else {
+            update_list(&self.diff_list, &state.rows, &rows);
+            for (index, row) in rows.iter().enumerate() {
+                if matches!(row, DiffRow::Thread(_)) {
+                    self.diff_list.remeasure_items(index..index + 1);
+                }
+            }
+        }
+        state.rows = rows;
+    }
+
+    fn write_on_line(&mut self, line: Option<LineRef>, window: &mut Window, cx: &mut Context<Self>) {
+        self.line = line;
+        self.send_error = None;
+        self.rebuild_diff(cx);
+        self.reload_stale_files(cx);
+        if self.line.is_some() {
+            self.line_composer.update(cx, |composer, cx| composer.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn send(&mut self, what: Send, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sending {
+            return;
+        }
+        let input = if matches!(what, Send::Line) { &self.line_composer } else { &self.composer };
+        let body = input.read(cx).value().trim().to_owned();
+        // Forgejo refuses these without a text.
+        if body.is_empty() && matches!(what, Send::Comment | Send::Line | Send::Reject) {
+            input.update(cx, |input, cx| input.focus(window, cx));
+            return;
+        }
+        let (client, repo, number) = (self.client.clone(), self.subject.repo.clone(), self.subject.number);
+        let line = self.line.clone();
+        // Not the newest one: the server has to refuse what nobody has looked at.
+        let head = self.merge_head.clone();
+        self.sending = true;
+        self.send_error = None;
+        cx.notify();
+        let job = cx.background_executor().spawn(async move {
+            match what {
+                Send::Comment => return client.comment(&repo, number, &body).map(Some),
+                Send::Line => client.review(&repo, number, "COMMENT", &body, line.as_ref())?,
+                Send::Approve => client.review(&repo, number, "APPROVED", &body, None)?,
+                Send::Reject => client.review(&repo, number, "REQUEST_CHANGES", &body, None)?,
+                Send::Merge(style) => client.merge(&repo, number, style, &head)?,
+                Send::Open(open) => {
+                    // "Close with comment": the text goes first, like on the web.
+                    if !body.is_empty() {
+                        client.comment(&repo, number, &body)?;
+                    }
+                    client.set_open(&repo, number, open)?;
+                }
+            }
+            Ok(None)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.sending = false;
+                match result {
+                    Ok(comment) => {
+                        this.merging = false;
+                        if matches!(what, Send::Line) {
+                            this.line = None;
+                            this.line_composer.update(cx, |input, cx| input.set_value("", window, cx));
+                        } else if !matches!(what, Send::Merge(_)) {
+                            this.composer.update(cx, |input, cx| input.set_value("", window, cx));
+                            this.jump = Some(comment.map_or(Jump::End, Jump::Comment));
+                        }
+                        this.refresh(cx);
+                        cx.emit(IssueEvent::Changed);
+                    }
+                    Err(error) => this.send_error = Some(format!("{error:#}").into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Two lines, so that the conversation gets the room: title and actions, then facts and pages.
+    fn header(&self, wide: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (state_icon, color, state_text) = state_look(self.subject.kind, self.subject.state);
+        let pull = self.details.as_ref().and_then(|details| details.pull.as_ref());
+        let can_push = self.details.as_ref().is_some_and(|details| details.repo.permissions.push);
+        let mergeable = self.subject.state == State::Open && pull.is_some() && can_push;
+        let repo = self.subject.repo.clone();
+        let button = |id: &'static str| Button::new(id).h(px(28.)).px(px(10.));
+        let (ask, run, menu) = (self.subject.clone(), self.subject.clone(), self.subject.clone());
+        v_flex()
+            .px(px(16.))
+            .pt(px(10.))
+            .border_b_1()
+            .border_color(c(p().border))
+            .child(
+                h_flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .pt(px(2.))
+                            .text_size(px(17.))
+                            .line_height(px(24.))
+                            .line_clamp(2)
+                            .text_ellipsis()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.subject.title.clone()),
+                    )
+                    .when(wide, |this| {
+                        this.child(
+                            button("ask-t3")
+                                .label(t("In T3 fragen", "Ask in T3"))
+                                .tooltip(t(
+                                    "Entwurf in T3 Code öffnen und noch etwas dazuschreiben",
+                                    "Open a draft in T3 Code and add to it",
+                                ))
+                                .on_click(move |_, window, cx| {
+                                    window.dispatch_action(Box::new(AskT3((&ask).into())), cx);
+                                }),
+                        )
+                        .child(
+                            button("run-t3")
+                                .label(t("In T3 erledigen", "Do in T3"))
+                                .tooltip(t(
+                                    "Ein Agent erledigt es sofort, pusht und antwortet hier",
+                                    "An agent does it right away, pushes and answers here",
+                                ))
+                                .on_click(move |_, window, cx| {
+                                    window.dispatch_action(Box::new(RunT3((&run).into())), cx);
+                                }),
+                        )
+                    })
+                    .when(mergeable, |this| {
+                        this.child(button("merge").primary().label(t("Mergen", "Merge")).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.merging = !this.merging;
+                                let pull = this.details.as_ref().and_then(|details| details.pull.as_ref());
+                                this.merge_head = pull.map(|pull| pull.head.sha.clone()).unwrap_or_default();
+                                this.send_error = None;
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .child(
+                        Button::new("share")
+                            .ghost()
+                            .size(px(28.))
+                            .icon(menu_icon("share-android"))
+                            .tooltip(t("Teilen und öffnen", "Share and open"))
+                            .dropdown_menu_with_anchor(Anchor::TopRight, move |this, _, _| {
+                                subject_menu(this, &menu)
+                            }),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .min_h(px(34.))
+                    .gap(px(14.))
+                    .text_size(px(13.))
+                    .text_color(c(p().text_muted))
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap(px(6.))
+                            .text_color(c(color))
+                            .child(icon(state_icon).text_color(c(color)))
+                            .child(state_text),
+                    )
+                    .child(
+                        div()
+                            .id("repo")
+                            .min_w_0()
+                            .truncate()
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(c(p().text)))
+                            .child(format!("{repo} #{}", self.subject.number))
+                            .on_click(move |_, window, cx| {
+                                let subject =
+                                    Subject { title: repo.clone(), repo: repo.clone(), ..Subject::default() };
+                                window.dispatch_action(Box::new(super::OpenSubject(subject)), cx);
+                            }),
+                    )
+                    // The branches give way first.
+                    .child(div().flex_1().min_w_0().flex_shrink(20.).when_some(pull, |this, pull| {
+                        this.child(
+                            h_flex()
+                                .gap(px(6.))
+                                .overflow_hidden()
+                                .font_family(MONO_FONT)
+                                .text_size(px(12.))
+                                .child(div().min_w_0().truncate().child(pull.head.label.clone()))
+                                .child(icon("arrow-right").size(px(12.)))
+                                .child(div().flex_none().child(pull.base.label.clone())),
+                        )
+                    }))
+                    .children(self.pages(cx)),
+            )
+    }
+
+    /// Asks once more before merging, right under the button that opened it.
+    fn merge_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let details = self.details.as_ref().filter(|_| self.merging)?;
+        let pull = details.pull.as_ref()?;
+        let styles = merge_styles(&details.repo);
+        let chosen = self
+            .merge_style
+            .or_else(|| styles.iter().map(|(id, _)| *id).find(|id| *id == details.repo.default_merge_style))
+            .or_else(|| styles.first().map(|(id, _)| *id));
+        let failing = details
+            .checks
+            .iter()
+            .filter(|check| matches!(check.status.as_str(), "failure" | "error"))
+            .count();
+        Some(
+            v_flex()
+                .mx(px(20.))
+                .mt(px(12.))
+                .p(px(14.))
+                .gap(px(12.))
+                .rounded(px(8.))
+                .bg(c(p().raised))
+                .child(format!("{} {} {}", pull.head.label, t("mergen in", "into"), pull.base.label))
+                .when(!pull.mergeable, |this| {
+                    this.child(error_line(t(
+                        "Es gibt Konflikte, oder der Server prüft noch. So lässt sich das nicht mergen.",
+                        "There are conflicts, or the server is still checking. This cannot be merged yet.",
+                    )))
+                })
+                .when(pull.head.sha != self.merge_head, |this| {
+                    this.child(error_line(t(
+                        "Inzwischen wurde gepusht. Schau dir die Änderungen an und öffne das Mergen neu.",
+                        "Something was pushed meanwhile. Look at the changes and open the merge again.",
+                    )))
+                })
+                .when(failing > 0, |this| {
+                    this.child(error_line(match failing {
+                        1 => t("Ein Check ist fehlgeschlagen.", "One check has failed.").to_owned(),
+                        _ => format!("{failing} {}", t("Checks sind fehlgeschlagen.", "checks have failed.")),
+                    }))
+                })
+                .child(h_flex().flex_wrap().gap(px(16.)).children(styles.into_iter().map(|(id, label)| {
+                    let active = chosen == Some(id);
+                    h_flex()
+                        .id(id)
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .text_color(c(if active { p().text } else { p().text_muted }))
+                        .child(
+                            div()
+                                .size(px(14.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(c(if active { p().accent } else { p().text_faint }))
+                                .when(active, |this| this.border_4()),
+                        )
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.merge_style = Some(id);
+                            cx.notify();
+                        }))
+                })))
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .when_some(chosen, |this, style| {
+                            this.child(
+                                Button::new("merge-now")
+                                    .primary()
+                                    .h(px(28.))
+                                    .px(px(12.))
+                                    .label(t("Jetzt mergen", "Merge now"))
+                                    .loading(self.sending)
+                                    .disabled(self.sending || !pull.mergeable)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.send(Send::Merge(style), window, cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("merge-cancel")
+                                .ghost()
+                                .h(px(28.))
+                                .px(px(12.))
+                                .label(t("Abbrechen", "Cancel"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.merging = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .when_some(self.send_error.clone(), |this, error| this.child(error_line(error))),
+        )
+    }
+
+    fn pages(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let pull = self.details.as_ref()?.pull.as_ref()?;
+        let page = |id, label, count, page| {
+            text_tab(id, label, count, self.page == page)
+                .on_click(cx.listener(move |this, _, _, cx| this.turn_to(page, cx)))
+        };
+        let files = Some(pull.changed_files as usize);
+        Some(
+            h_flex()
+                .flex_none()
+                .self_end()
+                .gap(px(16.))
+                .child(page("conversation", t("Verlauf", "Conversation"), None, Page::Conversation))
+                .child(
+                    page("files", t("Dateien", "Files"), files, Page::Files)
+                        .child(diff_size(pull.additions as usize, pull.deletions as usize)),
+                )
+                .child(page("commits", "Commits", None, Page::Commits)),
+        )
+    }
+
+    /// What the right mouse button offers on a message.
+    fn menu_of(
+        &self,
+        message: Message,
+        text: Option<&Entity<TextViewState>>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + use<> {
+        let spot = Spot { subject: self.subject.clone(), message: Some(message) };
+        let text = text.cloned();
+        move |menu, _, cx| {
+            let selected = text.as_ref().map(|text| text.read(cx).selected_text()).unwrap_or_default();
+            message_menu(menu, &spot, &selected)
+        }
+    }
+
+    fn row(&mut self, index: usize, _: &mut Window, _: &mut Context<Self>) -> AnyElement {
+        let Some(row) = self.rows.get(index) else { return div().into_any_element() };
+        let time = meta(ago(row.time));
+        let name = div().font_weight(FontWeight::SEMIBOLD).child(row.user.login.clone());
+        let speech = match row.kind {
+            RowKind::Speech => true,
+            RowKind::Note { .. } => row.text.is_some() || !row.inline.is_empty(),
+        };
+        let line = h_flex()
+            .flex_wrap()
+            .gap_x(px(6.))
+            .child(name)
+            .when(!row.action.is_empty(), |this| {
+                this.child(div().text_color(c(p().text_muted)).child(row.action.clone()))
+            })
+            .child(time)
+            .when(row.mention, |this| this.child(mention_mark()));
+        let left = match row.kind {
+            RowKind::Speech => avatar(&row.user, 32.),
+            RowKind::Note { icon: name, color } => h_flex()
+                .w(px(32.))
+                .h(px(20.))
+                .justify_center()
+                .child(icon(name).text_color(c(color)))
+                .into_any_element(),
+        };
+        let own = row.user.login == self.me;
+        let highlighted = self.highlight == Some(row.id);
+        let head = h_flex().id(("message", index)).items_start().w_full().gap(px(12.)).child(left).child(
+            v_flex().flex_1().min_w_0().gap(px(6.)).child(line).when_some(row.text.as_ref(), |this, text| {
+                this.child(
+                    div()
+                        .px(px(14.))
+                        .py(px(10.))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(if highlighted { c(p().accent) } else { transparent_black() })
+                        .bg(c(if own && row.id != 0 { p().own_comment } else { p().raised }))
+                        .child(markdown(text)),
+                )
+            }),
+        );
+        // Labels, pushes and the like say nothing of their own, so their menu is about the whole.
+        let head = if speech {
+            head.context_menu(self.menu_of(row.message(), row.text.as_ref())).into_any_element()
+        } else {
+            let subject = self.subject.clone();
+            head.context_menu(move |menu, _, _| subject_menu(menu, &subject)).into_any_element()
+        };
+        // Comments on the code are beside the head and not in it, because menus inside each other
+        // would all open.
+        v_flex()
+            .w_full()
+            .px(px(16.))
+            .pb(px(if speech { 14. } else { 10. }))
+            .gap(px(6.))
+            .child(head)
+            .children(row.inline.iter().map(|inline| {
+                v_flex()
+                    .id(("code-message", inline.comment.id as u64))
+                    .ml(px(44.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(c(if highlighted && row.text.is_none() {
+                        p().accent
+                    } else {
+                        p().border_strong
+                    }))
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .px(px(14.))
+                            .py(px(6.))
+                            .gap(px(8.))
+                            .child(meta(inline.comment.path.clone()).font_family(MONO_FONT))
+                            .when(inline.mention, |this| this.child(mention_mark()))
+                            .when(inline.comment.resolver.is_some(), |this| {
+                                this.child(meta(t("Erledigt", "Resolved")))
+                            }),
+                    )
+                    .child(hunk_tail(&inline.comment.diff_hunk))
+                    .child(div().px(px(14.)).py(px(10.)).child(markdown(&inline.text)))
+                    .context_menu(self.menu_of(inline.message(), Some(&inline.text)))
+            }))
+            .into_any_element()
+    }
+
+    fn conversation(&self, wide: bool, cx: &mut Context<Self>) -> AnyElement {
+        let Some(details) = &self.details else { return div().into_any_element() };
+        h_flex()
+            .items_start()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .child(list(self.list.clone(), cx.processor(Self::row)).size_full().pt(px(12.)))
+                            .vertical_scrollbar(&self.list),
+                    )
+                    .child(self.reply(cx)),
+            )
+            .when(wide && has_facts(details), |this| this.child(sidebar(details)))
+            .into_any_element()
+    }
+
+    /// One line until it needs more. What is rare or needs a text first is behind the last button.
+    fn reply(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let has_text = !self.composer.read(cx).value().trim().is_empty();
+        let open = matches!(self.subject.state, State::Open | State::Draft);
+        let reviewable = open
+            && self.subject.kind == Kind::Pull
+            && self.details.as_ref().is_some_and(|details| details.issue.user.login != self.me);
+        let view = cx.entity();
+        let sending = self.sending;
+        let merged = self.subject.state == State::Merged;
+        let button = |id: &'static str| Button::new(id).h(px(36.)).px(px(12.));
+        v_flex()
+            .px(px(16.))
+            .pt(px(6.))
+            .pb(px(12.))
+            .gap(px(8.))
+            .when_some(self.send_error.clone().filter(|_| !self.merging), |this, error| {
+                this.child(error_line(error))
+            })
+            .child(
+                h_flex()
+                    .items_end()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w_0().child(self.field.clone()))
+                    .when(reviewable, |this| {
+                        this.child(
+                            button("approve").label(t("Freigeben", "Approve")).disabled(sending).on_click(
+                                cx.listener(|this, _, window, cx| this.send(Send::Approve, window, cx)),
+                            ),
+                        )
+                    })
+                    .child(
+                        button("comment")
+                            .primary()
+                            .label(t("Kommentieren", "Comment"))
+                            .disabled(sending || !has_text)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.send(Send::Comment, window, cx)),
+                            ),
+                    )
+                    .when(!merged, |this| {
+                        this.child(
+                            Button::new("more")
+                                .size(px(36.))
+                                .icon(menu_icon("kebab-horizontal"))
+                                .tooltip(t("Mehr", "More"))
+                                .disabled(sending)
+                                .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                                    let item = |label, what: Send| {
+                                        let view = view.clone();
+                                        PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                            view.update(cx, |view, cx| view.send(what, window, cx));
+                                        })
+                                    };
+                                    menu.when(reviewable, |menu| {
+                                        menu.item(
+                                            item(t("Änderungen anfordern", "Request changes"), Send::Reject)
+                                                .disabled(!has_text),
+                                        )
+                                    })
+                                    .item(item(
+                                        match (open, has_text) {
+                                            (true, false) => t("Schließen", "Close"),
+                                            (true, true) => {
+                                                t("Kommentieren und schließen", "Comment and close")
+                                            }
+                                            (false, false) => t("Wieder öffnen", "Reopen"),
+                                            (false, true) => {
+                                                t("Kommentieren und wieder öffnen", "Comment and reopen")
+                                            }
+                                        },
+                                        Send::Open(!open),
+                                    ))
+                                }),
+                        )
+                    }),
+            )
+    }
+
+    fn files_page(&self, wide: bool, cx: &mut Context<Self>) -> AnyElement {
+        let state = match &self.files {
+            None => return empty(t("Lädt…", "Loading…")).into_any_element(),
+            Some(Err(error)) => return error_line(error.clone()).p(px(20.)).into_any_element(),
+            Some(Ok(state)) => state,
+        };
+        let names = state.files.iter().enumerate().map(|(index, file)| {
+            let (folder, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
+            h_flex()
+                .id(index)
+                .gap(px(8.))
+                .px(px(8.))
+                .py(px(5.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|style| style.bg(c(p().row_hover)))
+                .child(file_icon(file.change))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_size(px(13.)).truncate().child(name.to_owned()))
+                        .when(!folder.is_empty(), |this| {
+                            this.child(meta_box().truncate().child(folder.to_owned()))
+                        }),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let Some(Ok(state)) = &this.files else { return };
+                    if let Some(row) = state.rows.iter().position(|row| *row == DiffRow::File(index)) {
+                        this.diff_list.scroll_to(ListOffset { item_ix: row, offset_in_item: px(0.) });
+                        cx.notify();
+                    }
+                }))
+        });
+        h_flex()
+            .items_start()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .when(wide, |this| {
+                this.child(
+                    v_flex()
+                        .id("file-names")
+                        .w(px(230.))
+                        .flex_none()
+                        .h_full()
+                        .p(px(10.))
+                        .border_r_1()
+                        .border_color(c(p().border))
+                        .overflow_y_scroll()
+                        .children(names),
+                )
+            })
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(list(self.diff_list.clone(), cx.processor(Self::diff_row)).size_full())
+                    .vertical_scrollbar(&self.diff_list),
+            )
+            .into_any_element()
+    }
+
+    fn diff_row(&mut self, index: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(Ok(state)) = &self.files else { return div().into_any_element() };
+        match state.rows.get(index) {
+            None => div().into_any_element(),
+            Some(&DiffRow::File(file_index)) => {
+                let file = &state.files[file_index];
+                let collapsed = state.collapsed.contains(&file_index);
+                let name = if file.change == FileChange::Moved && file.old_path != file.path {
+                    format!("{} → {}", file.old_path, file.path)
+                } else {
+                    file.path.clone()
+                };
+                let header = h_flex()
+                    .id(("file", file_index))
+                    .w_full()
+                    .px(px(14.))
+                    .py(px(9.))
+                    .gap(px(8.))
+                    .bg(c(p().raised))
+                    .cursor_pointer()
+                    .child(icon(if collapsed { "chevron-right" } else { "chevron-down" }))
+                    .child(file_icon(file.change))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(MONO_FONT)
+                            .text_size(px(12.5))
+                            .child(name),
+                    )
+                    .when(!file.binary, |this| this.child(diff_size(file.added, file.removed)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(Ok(state)) = &mut this.files
+                            && !state.collapsed.remove(&file_index)
+                        {
+                            state.collapsed.insert(file_index);
+                        }
+                        this.rebuild_diff(cx);
+                        cx.notify();
+                    }));
+                // The list measures its rows without their margins, so space goes inside.
+                div().w_full().when(file_index > 0, |this| this.pt(px(20.))).child(header).into_any_element()
+            }
+            Some(&DiffRow::Note(file)) => empty(if state.files[file].binary {
+                t("Binärdatei", "Binary file")
+            } else {
+                t("Kein Inhalt geändert", "No content changed")
+            })
+            .into_any_element(),
+            Some(&DiffRow::Hunk(file, hunk)) => {
+                let hunk = &state.files[file].hunks[hunk];
+                h_flex()
+                    .w_full()
+                    .px(px(14.))
+                    .py(px(5.))
+                    .font_family(MONO_FONT)
+                    .child(
+                        meta(format!(
+                            "{} {}  {}",
+                            t("Zeile", "Line"),
+                            hunk.new_start.max(hunk.old_start),
+                            hunk.context
+                        ))
+                        .text_color(c(p().text_faint))
+                        .truncate(),
+                    )
+                    .into_any_element()
+            }
+            Some(&DiffRow::Line(file, hunk, line)) => {
+                let path = &state.files[file].path;
+                let line = &state.files[file].hunks[hunk].lines[line];
+                let target = LineRef {
+                    path: path.clone(),
+                    new: line.new,
+                    old: if line.new == 0 { line.old } else { 0 },
+                };
+                code_line(line)
+                    .id(("line", index))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(c(p().raised)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.write_on_line(Some(target.clone()), window, cx)
+                    }))
+                    .into_any_element()
+            }
+            Some(&DiffRow::Thread(thread)) => div()
+                .w_full()
+                .px(px(14.))
+                .py(px(8.))
+                .child(v_flex().w_full().p(px(14.)).gap(px(14.)).rounded(px(10.)).bg(c(p().raised)).children(
+                    state.threads[thread].comments.iter().map(|inline| {
+                        h_flex()
+                            .id(("thread-message", inline.comment.id as u64))
+                            .items_start()
+                            .gap(px(10.))
+                            .child(avatar(&inline.comment.user, 24.))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(4.))
+                                    .child(
+                                        h_flex()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(inline.comment.user.login.clone()),
+                                            )
+                                            .child(meta(ago(inline.comment.created_at)))
+                                            .when(inline.mention, |this| this.child(mention_mark()))
+                                            .when(inline.comment.resolver.is_some(), |this| {
+                                                this.child(meta(t("Erledigt", "Resolved")))
+                                            }),
+                                    )
+                                    .child(markdown(&inline.text)),
+                            )
+                            .context_menu(self.menu_of(inline.message(), Some(&inline.text)))
+                    }),
+                ))
+                .into_any_element(),
+            Some(DiffRow::Compose) => v_flex()
+                .w_full()
+                .px(px(14.))
+                .py(px(8.))
+                .gap(px(8.))
+                .child(self.line_field.clone())
+                .when_some(self.send_error.clone(), |this, error| this.child(error_line(error)))
+                .child(
+                    h_flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            Button::new("line-cancel")
+                                .ghost()
+                                .h(px(28.))
+                                .px(px(12.))
+                                .label(t("Abbrechen", "Cancel"))
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.write_on_line(None, window, cx)),
+                                ),
+                        )
+                        .child(
+                            Button::new("line-send")
+                                .primary()
+                                .h(px(28.))
+                                .px(px(12.))
+                                .label(t("Kommentieren", "Comment"))
+                                .loading(self.sending)
+                                .disabled(self.sending)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.send(Send::Line, window, cx)),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        }
+    }
+
+    fn commits_page(&self) -> AnyElement {
+        let commits = match &self.commits {
+            None => return empty(t("Lädt…", "Loading…")).into_any_element(),
+            Some(Err(error)) => return error_line(error.clone()).p(px(20.)).into_any_element(),
+            Some(Ok(commits)) => commits,
+        };
+        div()
+            .id("commits")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(10.))
+            .children(commits.iter().enumerate().map(|(index, commit)| {
+                let url = format!("{}/{}/commit/{}", self.client.base, self.subject.repo, commit.sha);
+                let title = commit.commit.message.lines().next().unwrap_or_default().to_owned();
+                let author = if commit.author.login.is_empty() {
+                    &commit.commit.author.name
+                } else {
+                    &commit.author.login
+                };
+                super::list_row(index, false)
+                    .child(avatar(&commit.author, 20.))
+                    .child(div().flex_1().min_w_0().child(title))
+                    .child(meta(format!("{author}, {}", ago(commit.commit.author.date))).pt(px(2.)))
+                    .child(
+                        meta(commit.sha.chars().take(8).collect::<String>())
+                            .font_family(MONO_FONT)
+                            .pt(px(2.)),
+                    )
+                    .on_click(move |_, _, cx| cx.open_url(&url))
+            }))
+            .into_any_element()
+    }
+}
+
+impl Render for IssueView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let wide = super::ROOM.load(std::sync::atomic::Ordering::Relaxed) > 760;
+        v_flex()
+            .size_full()
+            .child(self.header(wide, cx))
+            .children(self.merge_bar(cx))
+            .when_some(self.error.clone(), |this, error| {
+                this.child(
+                    h_flex().p(px(20.)).gap(px(16.)).child(error_line(error).flex_1()).child(
+                        Button::new("retry")
+                            .h(px(28.))
+                            .px(px(12.))
+                            .label(t("Nochmal versuchen", "Try again"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.error = None;
+                                this.refresh(cx);
+                                cx.notify();
+                            })),
+                    ),
+                )
+            })
+            .map(|this| match (&self.details, self.page) {
+                (None, _) if self.error.is_none() => this.child(empty(t("Lädt…", "Loading…")).px(px(20.))),
+                (None, _) => this,
+                (Some(_), Page::Conversation) => this.child(self.conversation(wide, cx)),
+                (Some(_), Page::Files) => this.child(self.files_page(wide, cx)),
+                (Some(_), Page::Commits) => this.child(self.commits_page()),
+            })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Send {
+    Comment,
+    Line,
+    Approve,
+    Reject,
+    Merge(&'static str),
+    Open(bool),
+}
+
+fn merge_styles(repo: &crate::api::Repo) -> Vec<(&'static str, &'static str)> {
+    [
+        (repo.allow_merge_commits, "merge", t("Merge-Commit", "Merge commit")),
+        (repo.allow_squash_merge, "squash", t("Zu einem Commit zusammenfassen", "Squash")),
+        (repo.allow_rebase, "rebase", t("Rebase, dann Fast-Forward", "Rebase, then fast-forward")),
+        (
+            repo.allow_rebase_explicit,
+            "rebase-merge",
+            t("Rebase mit Merge-Commit", "Rebase with merge commit"),
+        ),
+        (repo.allow_fast_forward_only_merge, "fast-forward-only", t("Nur Fast-Forward", "Fast-forward only")),
+    ]
+    .into_iter()
+    .filter_map(|(allowed, id, label)| allowed.then_some((id, label)))
+    .collect()
+}
+
+fn is_lock_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.ends_with(".lock")
+        || matches!(
+            name,
+            "package-lock.json" | "pnpm-lock.yaml" | "bun.lockb" | "go.sum" | "npm-shrinkwrap.json"
+        )
+}
+
+fn file_icon(change: FileChange) -> Svg {
+    let (name, color) = match change {
+        FileChange::Added => ("file-added", p().green),
+        FileChange::Removed => ("file-removed", p().red),
+        FileChange::Moved => ("file-moved", p().text_muted),
+        FileChange::Changed => ("file-diff", p().text_muted),
+    };
+    icon(name).text_color(c(color))
+}
+
+fn diff_size(added: usize, removed: usize) -> Div {
+    h_flex()
+        .flex_none()
+        .gap(px(6.))
+        .font_family(MONO_FONT)
+        .text_size(px(12.))
+        .child(div().text_color(c(p().green)).child(format!("+{added}")))
+        .child(div().text_color(c(p().red)).child(format!("−{removed}")))
+}
+
+fn diff_rows(state: &Files, writing: Option<&LineRef>) -> Vec<DiffRow> {
+    let mut rows = Vec::new();
+    for (f, file) in state.files.iter().enumerate() {
+        rows.push(DiffRow::File(f));
+        if state.collapsed.contains(&f) {
+            continue;
+        }
+        if file.hunks.is_empty() {
+            rows.push(DiffRow::Note(f));
+        }
+        let threads: Vec<usize> = (0..state.threads.len())
+            .filter(|thread| {
+                let path = &state.threads[*thread].line.path;
+                *path == file.path || *path == file.old_path
+            })
+            .collect();
+        for (h, hunk) in file.hunks.iter().enumerate() {
+            rows.push(DiffRow::Hunk(f, h));
+            for (l, line) in hunk.lines.iter().enumerate() {
+                rows.push(DiffRow::Line(f, h, l));
+                let here = |target: &LineRef| {
+                    if target.new > 0 {
+                        target.new == line.new
+                    } else {
+                        line.new == 0 && target.old == line.old
+                    }
+                };
+                rows.extend(
+                    threads
+                        .iter()
+                        .filter(|thread| here(&state.threads[**thread].line))
+                        .map(|thread| DiffRow::Thread(*thread)),
+                );
+                if writing.is_some_and(|target| target.path == file.path && here(target)) {
+                    rows.push(DiffRow::Compose);
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn code_line(line: &diff::Line) -> Div {
+    let (sign, fill) = match line.change {
+        Change::Added => ("+", Some(p().added)),
+        Change::Removed => ("−", Some(p().removed)),
+        Change::Same => (" ", None),
+    };
+    let number = |value: u32| {
+        div().w(px(44.)).flex_none().text_right().text_color(c(p().text_faint)).child(if value == 0 {
+            String::new()
+        } else {
+            value.to_string()
+        })
+    };
+    h_flex()
+        .items_start()
+        .w_full()
+        .font_family(MONO_FONT)
+        .text_size(px(12.5))
+        .line_height(px(20.))
+        .when_some(fill, |this, fill| this.bg(ca(fill)))
+        .child(number(line.old))
+        .child(number(line.new))
+        .child(div().w(px(28.)).flex_none().text_center().text_color(c(p().text_muted)).child(sign))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .pr(px(14.))
+                .child(StyledText::new(line.text.clone()).with_highlights(line.styles.iter().cloned())),
+        )
+}
+
+/// The last lines of the hunk a review comment belongs to, as Forgejo shows it.
+fn hunk_tail(hunk: &str) -> Div {
+    let lines: Vec<&str> = hunk.lines().filter(|line| !line.starts_with("@@")).collect();
+    v_flex()
+        .w_full()
+        .bg(ca(p().code))
+        .py(px(6.))
+        .font_family(MONO_FONT)
+        .text_size(px(12.))
+        .line_height(px(19.))
+        .children(lines[lines.len().saturating_sub(4)..].iter().map(|line| {
+            let fill = match line.as_bytes().first() {
+                Some(b'+') => Some(p().added),
+                Some(b'-') => Some(p().removed),
+                _ => None,
+            };
+            div()
+                .px(px(14.))
+                .when_some(fill, |this, fill| this.bg(ca(fill)))
+                .child((*line).replace('\t', "    "))
+        }))
+}
+
+fn sidebar(details: &Details) -> impl IntoElement + use<> {
+    let group =
+        |title: &'static str| v_flex().gap(px(8.)).child(meta(title).font_weight(FontWeight::SEMIBOLD));
+    let fact = |name: &str, color: u32, text: String, detail: String| {
+        h_flex().items_start().gap(px(8.)).child(icon(name).text_color(c(color)).mt(px(2.))).child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().text_size(px(13.)).truncate().child(text))
+                .when(!detail.is_empty(), |this| this.child(meta(detail))),
+        )
+    };
+    let reviewers = reviewers(details);
+    v_flex()
+        .id("details")
+        .w(px(204.))
+        .flex_none()
+        .h_full()
+        .px(px(14.))
+        .py(px(14.))
+        .gap(px(20.))
+        .border_l_1()
+        .border_color(c(p().border))
+        .overflow_y_scroll()
+        .when(!reviewers.is_empty(), |this| {
+            this.child(group("Reviews").children(reviewers.into_iter().map(|(user, state)| {
+                let (name, color, text) = match state {
+                    Some("APPROVED") => ("check-circle-fill", p().green, t("Freigegeben", "Approved")),
+                    Some("REQUEST_CHANGES") => {
+                        ("x-circle-fill", p().red, t("Will Änderungen", "Requested changes"))
+                    }
+                    Some(_) => ("comment", p().text_muted, t("Hat kommentiert", "Commented")),
+                    None => ("dot-fill", p().amber, t("Angefragt", "Requested")),
+                };
+                fact(name, color, user, text.to_owned())
+            })))
+        })
+        .when(!details.checks.is_empty(), |this| {
+            this.child(group("Checks").children(details.checks.iter().enumerate().map(|(index, check)| {
+                let (name, color, text) = match check.status.as_str() {
+                    "success" => ("check-circle-fill", p().green, t("Erfolgreich", "Passed")),
+                    "failure" | "error" => ("x-circle-fill", p().red, t("Fehlgeschlagen", "Failed")),
+                    "warning" => ("dot-fill", p().amber, t("Warnung", "Warning")),
+                    "skipped" => ("skip", p().text_faint, t("Übersprungen", "Skipped")),
+                    _ => ("dot-fill", p().amber, t("Läuft", "Running")),
+                };
+                let detail =
+                    if check.description.is_empty() { text.to_owned() } else { check.description.clone() };
+                let url = check.target_url.clone();
+                fact(name, color, check.context.clone(), detail).id(index).when(!url.is_empty(), |this| {
+                    this.cursor_pointer().on_click(move |_, window, cx| {
+                        window.dispatch_action(Box::new(super::OpenLink(url.clone().into())), cx);
+                    })
+                })
+            })))
+        })
+        .when(!details.issue.labels.is_empty(), |this| {
+            this.child(group("Labels").children(details.issue.labels.iter().map(|label| {
+                let color =
+                    u32::from_str_radix(label.color.trim_start_matches('#'), 16).unwrap_or(p().text_muted);
+                h_flex()
+                    .gap(px(8.))
+                    .child(div().mx(px(4.)).size(px(8.)).flex_none().rounded_full().bg(c(color)))
+                    .child(div().text_size(px(13.)).truncate().child(label.name.clone()))
+            })))
+        })
+        .when(!details.issue.assignees.is_empty(), |this| {
+            this.child(group(t("Zugewiesen", "Assigned")).children(details.issue.assignees.iter().map(
+                |user| {
+                    h_flex()
+                        .gap(px(8.))
+                        .child(avatar(user, 16.))
+                        .child(div().text_size(px(13.)).truncate().child(user.login.clone()))
+                },
+            )))
+        })
+}
+
+fn has_facts(details: &Details) -> bool {
+    !details.checks.is_empty()
+        || !details.issue.labels.is_empty()
+        || !details.issue.assignees.is_empty()
+        || !reviewers(details).is_empty()
+}
+
+/// The newest verdict of everybody, then who was asked and has not answered yet.
+fn reviewers(details: &Details) -> Vec<(String, Option<&str>)> {
+    let mut people: Vec<(String, Option<&str>)> = Vec::new();
+    let author = &details.issue.user.login;
+    for review in details.reviews.iter().filter(|review| !review.dismissed && review.user.login != *author) {
+        let state = review.state.as_str();
+        if !matches!(state, "APPROVED" | "REQUEST_CHANGES" | "COMMENT") {
+            continue;
+        }
+        match people.iter_mut().find(|(login, _)| *login == review.user.login) {
+            // A later remark does not take back an approval.
+            Some((_, old)) if state != "COMMENT" => *old = Some(state),
+            Some(_) => {}
+            None => people.push((review.user.login.clone(), Some(state))),
+        }
+    }
+    let requested = details.pull.iter().flat_map(|pull| &pull.requested_reviewers);
+    for user in requested {
+        if !people.iter().any(|(login, _)| *login == user.login) {
+            people.push((user.login.clone(), None));
+        }
+    }
+    people
+}
+
+/// Rendered Markdown in which your own name is marked.
+fn speech(
+    body: &str,
+    base: &str,
+    repo: &str,
+    me: &str,
+    cx: &mut Context<IssueView>,
+) -> Entity<TextViewState> {
+    let source = prepare(body, base, repo);
+    let text = cx.new(|cx| TextViewState::markdown(&source, cx));
+    if mentions(body, me) {
+        let me = me.to_owned();
+        let mark = move |text: &mut TextViewState, cx: &mut Context<TextViewState>| {
+            let rendered = text.rendered_text();
+            let marks = mention_ranges(rendered.as_str(), &me)
+                .into_iter()
+                .map(|range| RangeHighlight::new(range, ca(p().selection)));
+            let _ = text.set_range_highlights(marks, cx);
+            !rendered.is_empty()
+        };
+        // Long texts are read in the background, so their marks come when they are done.
+        if !text.update(cx, |text, cx| mark(text, cx)) {
+            let mut done = false;
+            cx.observe(&text, move |_, text, cx| {
+                if !done {
+                    done = text.update(cx, |text, cx| mark(text, cx));
+                }
+            })
+            .detach();
+        }
+    }
+    text
+}
+
+/// Text entities are kept while their text is unchanged, so a refresh neither flickers nor
+/// drops a selection.
+fn build_rows(
+    details: &Details,
+    client: &Client,
+    repo: &str,
+    me: &str,
+    mut old: Vec<Row>,
+    cx: &mut Context<IssueView>,
+) -> Vec<Row> {
+    let mut old_inline: HashMap<i64, (String, Entity<TextViewState>)> = old
+        .iter_mut()
+        .flat_map(|row| std::mem::take(&mut row.inline))
+        .map(|inline| (inline.comment.id, (inline.comment.body, inline.text)))
+        .collect();
+    let mut text = |id: i64, body: &str, cx: &mut Context<IssueView>| {
+        if body.trim().is_empty() {
+            return None;
+        }
+        if let Some(row) = old.iter_mut().find(|row| row.id == id && row.source == body)
+            && let Some(text) = row.text.take()
+        {
+            return Some(text);
+        }
+        Some(speech(body, &client.base, repo, me, cx))
+    };
+    let issue = &details.issue;
+    let description = if issue.body.trim().is_empty() {
+        t("*Keine Beschreibung*", "*No description*")
+    } else {
+        &issue.body
+    };
+    let mut rows = vec![Row {
+        id: 0,
+        kind: RowKind::Speech,
+        user: issue.user.clone(),
+        action: t("hat das geöffnet", "opened this").into(),
+        time: issue.created_at,
+        text: text(0, description, cx),
+        source: description.to_owned(),
+        mention: mentions(description, me),
+        inline: Vec::new(),
+    }];
+    for event in &details.events {
+        let Some((kind, action)) = describe(event, details) else { continue };
+        let shows_text = matches!(event.kind.as_str(), "comment" | "review");
+        let inline: Vec<Inline> = if event.kind == "review" {
+            details
+                .review_comments
+                .iter()
+                .filter(|comment| comment.pull_request_review_id == event.review_id)
+                .map(|comment| Inline {
+                    comment: comment.clone(),
+                    mention: mentions(&comment.body, me),
+                    text: match old_inline.remove(&comment.id).filter(|(body, _)| *body == comment.body) {
+                        Some((_, text)) => text,
+                        None => speech(&comment.body, &client.base, repo, me, cx),
+                    },
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        rows.push(Row {
+            id: event.id,
+            kind,
+            user: event.user.clone(),
+            action,
+            time: event.created_at,
+            text: if shows_text { text(event.id, &event.body, cx) } else { None },
+            source: event.body.clone(),
+            mention: shows_text && mentions(&event.body, me),
+            inline,
+        });
+    }
+    rows
+}
+
+fn describe(event: &Event, details: &Details) -> Option<(RowKind, String)> {
+    let note = |icon, color, text: &str| Some((RowKind::Note { icon, color }, text.to_owned()));
+    let quiet = p().text_muted;
+    let pull = details.pull.is_some();
+    match event.kind.as_str() {
+        "comment" => Some((RowKind::Speech, String::new())),
+        "review" => {
+            let state = details
+                .reviews
+                .iter()
+                .find(|review| review.id == event.review_id)
+                .map(|review| review.state.as_str());
+            match state {
+                Some("APPROVED") => note("check-circle-fill", p().green, t("hat freigegeben", "approved")),
+                Some("REQUEST_CHANGES") => {
+                    note("x-circle-fill", p().red, t("möchte Änderungen", "requested changes"))
+                }
+                // Drafts of a review nobody has sent yet.
+                Some("PENDING") => None,
+                _ => note("eye", quiet, t("hat den Code kommentiert", "reviewed")),
+            }
+        }
+        "pull_push" => {
+            let push: serde_json::Value = serde_json::from_str(&event.body).unwrap_or_default();
+            let count = push["commit_ids"].as_array().map_or(0, Vec::len);
+            if push["is_force_push"].as_bool() == Some(true) {
+                return note(
+                    "repo-push",
+                    p().amber,
+                    t("hat den Branch überschrieben", "force-pushed the branch"),
+                );
+            }
+            let text = match count {
+                1 => t("hat einen Commit gepusht", "pushed a commit").to_owned(),
+                _ => format!("{} {count} {}", t("hat", "pushed"), t("Commits gepusht", "commits")),
+            };
+            note("git-commit", quiet, &text)
+        }
+        "close" => note(
+            if pull { "git-pull-request-closed" } else { "issue-closed" },
+            p().red,
+            t("hat geschlossen", "closed this"),
+        ),
+        "reopen" => note(
+            if pull { "git-pull-request" } else { "issue-opened" },
+            p().green,
+            t("hat wieder geöffnet", "reopened this"),
+        ),
+        "merge_pull" => note("git-merge", p().merged, t("hat gemergt", "merged this")),
+        "label" => {
+            let label = event.label.as_ref()?.name.clone();
+            let text = if event.body == "1" {
+                format!("{} {label}{}", t("hat das Label", "added the label"), t(" gesetzt", ""))
+            } else {
+                format!("{} {label}{}", t("hat das Label", "removed the label"), t(" entfernt", ""))
+            };
+            note("tag", quiet, &text)
+        }
+        "assignees" => {
+            let name = event.assignee.as_ref().map(|user| user.login.clone()).unwrap_or_default();
+            let text = if event.removed_assignee {
+                format!("{} {name}{}", t("hat", "unassigned"), t(" die Zuweisung entzogen", ""))
+            } else {
+                format!("{} {name}{}", t("hat das", "assigned"), t(" zugewiesen", ""))
+            };
+            note("person", quiet, &text)
+        }
+        "review_request" => {
+            let name = event.assignee.as_ref().map(|user| user.login.clone()).unwrap_or_default();
+            let text = if event.removed_assignee {
+                format!(
+                    "{} {name}{}",
+                    t("hat die Review-Anfrage an", "removed the review request for"),
+                    t(" zurückgezogen", "")
+                )
+            } else {
+                format!("{} {name}{}", t("hat", "requested a review from"), t(" um ein Review gebeten", ""))
+            };
+            note("eye", quiet, &text)
+        }
+        "change_title" => note(
+            "pencil",
+            quiet,
+            &format!(
+                "{} „{}“ → „{}“",
+                t("hat den Titel geändert:", "changed the title:"),
+                event.old_title,
+                event.new_title
+            ),
+        ),
+        "delete_branch" => note("git-branch", quiet, t("hat den Branch gelöscht", "deleted the branch")),
+        "lock" => note("lock", quiet, t("hat die Diskussion gesperrt", "locked the conversation")),
+        "unlock" => note("lock", quiet, t("hat die Diskussion entsperrt", "unlocked the conversation")),
+        "commit_ref" => {
+            note("git-commit", quiet, t("hat das in einem Commit erwähnt", "mentioned this in a commit"))
+        }
+        "issue_ref" | "pull_ref" | "comment_ref" => {
+            let place = event
+                .ref_issue
+                .as_ref()
+                .map(|issue| format!(" {}#{} {}", issue.repository.full_name, issue.number, issue.title))
+                .unwrap_or_default();
+            note("link-external", quiet, &format!("{}{place}", t("hat das erwähnt in", "mentioned this in")))
+        }
+        "milestone" => note("tag", quiet, t("hat den Meilenstein geändert", "changed the milestone")),
+        // The code comments themselves are shown inside their review.
+        "code" => None,
+        // Something newer than this app: better a plain name than a hole in the history.
+        other => note("dot-fill", quiet, &other.replace('_', " ")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::differing;
+
+    /// Every small old and new list: replacing the reported range must give the new one.
+    #[test]
+    fn the_differing_range_turns_old_into_new() {
+        let mut lists: Vec<Vec<u8>> = vec![Vec::new()];
+        for index in 0.. {
+            if lists[index].len() == 6 {
+                break;
+            }
+            for item in 0..3 {
+                let mut next = lists[index].clone();
+                next.push(item);
+                lists.push(next);
+            }
+        }
+        for old in &lists {
+            for new in &lists {
+                let (start, old_end, new_end) = differing(old, new);
+                let mut got = old.clone();
+                got.splice(start..old_end, new[start..new_end].iter().copied());
+                assert_eq!(&got, new, "{old:?} {new:?}");
+                if new.starts_with(old) {
+                    assert_eq!((start, old_end), (old.len(), old.len()), "appending touches nothing");
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,38 @@
+[package]
+name = "amboso"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A native Forgejo client built with GPUI"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+directories = "6"
+futures = "0.3"
+getrandom = "0.3"
+gpui-kit = { version = "=0.7.1", features = ["tree-sitter-languages"] }
+keyring = { version = "3", default-features = false, features = ["async-secret-service", "async-io", "crypto-rust", "apple-native", "windows-native"] }
+notify-rust = "4"
+open = "5"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ureq = { version = "3", features = ["json"] }
+url = "2"
+
+[dev-dependencies]
+gpui-kit = { version = "=0.7.1", features = ["test-support"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+strip = true

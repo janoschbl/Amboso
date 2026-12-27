@@ -1,0 +1,2080 @@
+//! The window: title bar, rail, list, tabs, and the polling that feeds them.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::StreamExt as _;
+use futures::channel::mpsc::{UnboundedSender, unbounded};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::{TitleBar, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use super::issue::{IssueEvent, IssueView, Jump};
+use super::login::{LoginView, SignedIn};
+use super::repo::RepoView;
+use super::{
+    AskT3, CopyLink, CopyText, OpenLink, OpenSubject, OpenWeb, PickFolder, PutAside, RunT3, avatar,
+    button_box, empty, error_line, icon, icon_button, issue_row, list_row, mention_mark, meta, meta_box,
+    numbered, subject_icon, subject_menu,
+};
+use crate::api::{
+    Client, ImageHttp, Issue, Kind, Notification, Preview, Repo, SignedOut, Spot, Subject, Talks, User,
+    Waiting,
+};
+use crate::i18n::{ago, t};
+use crate::store::{self, Settings};
+use crate::theme::{self, c, p};
+use crate::{notify, notify::Announcement, notify::Click, t3};
+
+actions!(
+    amboso,
+    [
+        TogglePalette,
+        PaletteUp,
+        PaletteDown,
+        CloseTab,
+        ReopenTab,
+        NextTab,
+        PreviousTab,
+        Refresh,
+        ShowInbox,
+        ShowPulls,
+        ShowIssues,
+        ShowRepos,
+        ToggleTheme,
+        SignOut,
+        Quit
+    ]
+);
+
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = amboso, no_json)]
+pub struct GoToTab(pub usize);
+
+const POLL: Duration = Duration::from_secs(30);
+/// How often the open tab looks for news, and how many looks until it reads everything again.
+const LIVE: Duration = Duration::from_secs(3);
+const LOOKS_PER_READ: usize = 10;
+/// One turn of the refresh arrows.
+const TURN: Duration = Duration::from_millis(700);
+/// Your own answers on the web do not notify you, so the lists are read again now and then.
+const POLLS_PER_LIST: usize = 4;
+
+/// Width of a tab with room, and the one below which its title would be nothing but dots.
+const TAB: f32 = 220.;
+const TAB_TITLE: f32 = 118.;
+
+const RAIL: f32 = 68.;
+const SIDE: f32 = 330.;
+const SIDE_MIN: f32 = 190.;
+const SIDE_MAX: f32 = 600.;
+/// What the open tab keeps at least.
+const MAIN_MIN: f32 = 420.;
+
+/// Dragged while the list changes its width.
+struct SideEdge;
+
+struct Nothing;
+
+impl Render for Nothing {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("secondary-k", TogglePalette, None),
+        KeyBinding::new("up", PaletteUp, Some("Palette > Input")),
+        KeyBinding::new("down", PaletteDown, Some("Palette > Input")),
+        KeyBinding::new("escape", TogglePalette, Some("Palette > Input")),
+        KeyBinding::new("secondary-w", CloseTab, None),
+        KeyBinding::new("secondary-shift-t", ReopenTab, None),
+        KeyBinding::new("ctrl-tab", NextTab, None),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
+        KeyBinding::new("secondary-r", Refresh, None),
+        KeyBinding::new("alt-1", ShowInbox, None),
+        KeyBinding::new("alt-2", ShowPulls, None),
+        KeyBinding::new("alt-3", ShowIssues, None),
+        KeyBinding::new("alt-4", ShowRepos, None),
+        KeyBinding::new("secondary-q", Quit, None),
+    ]);
+    cx.bind_keys((1..=9).map(|n| KeyBinding::new(&format!("secondary-{n}"), GoToTab(n - 1), None)));
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Section {
+    Inbox,
+    Pulls,
+    Issues,
+    Repos,
+}
+
+type Groups = Vec<(&'static str, Vec<Issue>)>;
+
+enum Page {
+    Issue(Entity<IssueView>),
+    Repo(Entity<RepoView>),
+}
+
+struct Tab {
+    subject: Subject,
+    /// Restored tabs load when they are first looked at.
+    page: Option<Page>,
+    _events: Option<Subscription>,
+}
+
+/// A row of the inbox.
+#[derive(Clone, PartialEq)]
+enum Entry {
+    Title(&'static str),
+    /// Index into `waiting`, and whether there is an unread notification for it.
+    Waiting(usize, bool),
+    /// Index into the notifications.
+    News(usize),
+}
+
+struct Session {
+    client: Arc<Client>,
+    me: User,
+}
+
+struct Palette {
+    input: Entity<InputState>,
+    selected: usize,
+    found: Vec<Issue>,
+    scroll: ScrollHandle,
+    search: Option<Task<()>>,
+    before: Option<FocusHandle>,
+    _events: Subscription,
+}
+
+pub struct Shell {
+    images: Arc<ImageHttp>,
+    settings: Settings,
+    login: Option<(Entity<LoginView>, Subscription)>,
+    session: Option<Session>,
+    section: Section,
+    notifications: Vec<Notification>,
+    /// Newest comments by notification, so a poll does not fetch them again.
+    previews: HashMap<(i64, String), Preview>,
+    /// Open pull requests in which somebody else had the last word.
+    waiting: Vec<Waiting>,
+    talks: Arc<Talks>,
+    show_read: bool,
+    inbox_list: ListState,
+    inbox_entries: RefCell<Vec<Entry>>,
+    /// What the list was measured with: every row with everything that decides its height.
+    inbox_rows: RefCell<Vec<String>>,
+    read: Option<Vec<Notification>>,
+    pulls: Option<Groups>,
+    issues: Option<Groups>,
+    repos: Option<Vec<Repo>>,
+    offline: Option<SharedString>,
+    tabs: Vec<Tab>,
+    active: Option<usize>,
+    closed: Vec<Subject>,
+    tab_scroll: ScrollHandle,
+    palette: Option<Palette>,
+    clicked: UnboundedSender<Click>,
+    /// One line at the bottom of the window, and whether it is an error.
+    notice: Option<(SharedString, bool)>,
+    notice_end: Option<Task<()>>,
+    /// Pull requests on their way to T3 Code. A second click must not start a second agent.
+    handing_over: Vec<Spot>,
+    poll: Option<Task<()>>,
+    lists: Option<Task<()>>,
+    lists_loading: bool,
+    live: Option<Task<()>>,
+    /// Number of the running turn of the refresh arrows.
+    spin: Option<usize>,
+    turns: usize,
+    focus: FocusHandle,
+}
+
+impl Shell {
+    pub fn new(images: Arc<ImageHttp>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let settings = Settings::load();
+        theme::apply(!settings.light, cx);
+        let (clicked, mut clicks) = unbounded();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(click) = clicks.next().await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    raise(window, cx);
+                    this.open_click(click, window, cx);
+                });
+            }
+        })
+        .detach();
+        let mut this = Self {
+            images,
+            login: None,
+            session: None,
+            section: Section::Inbox,
+            notifications: Vec::new(),
+            previews: HashMap::new(),
+            waiting: Vec::new(),
+            talks: Arc::default(),
+            show_read: false,
+            inbox_list: ListState::new(0, ListAlignment::Top, px(400.)),
+            inbox_entries: RefCell::default(),
+            inbox_rows: RefCell::default(),
+            read: None,
+            pulls: None,
+            issues: None,
+            repos: None,
+            offline: None,
+            tabs: Vec::new(),
+            active: None,
+            closed: Vec::new(),
+            tab_scroll: ScrollHandle::new(),
+            palette: None,
+            clicked,
+            notice: None,
+            notice_end: None,
+            handing_over: Vec::new(),
+            poll: None,
+            lists: None,
+            lists_loading: false,
+            live: None,
+            spin: None,
+            turns: 0,
+            focus: cx.focus_handle(),
+            settings,
+        };
+        this.focus.focus(window, cx);
+        match this.settings.server.clone() {
+            Some(server) => this.resume(server, window, cx),
+            None => this.show_login(None, window, cx),
+        }
+        this
+    }
+
+    /// Sign in with the stored login. Reading the keyring can wait for the user, so off the UI thread.
+    fn resume(&mut self, server: String, window: &mut Window, cx: &mut Context<Self>) {
+        let address = server.clone();
+        let job = cx.background_executor().spawn(async move {
+            let Some(tokens) = store::load_tokens(&address) else { anyhow::bail!(SignedOut) };
+            let issuer =
+                crate::auth::discover(&address).map_or_else(|_| address.clone(), |server| server.issuer);
+            let client = Client::new(address, issuer, tokens);
+            let me = client.me()?;
+            Ok((Arc::new(client), me))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = job.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok((client, me)) => this.start(client, me, window, cx),
+                Err(error) if error.is::<SignedOut>() => {
+                    this.show_login(Some(error.to_string().into()), window, cx);
+                }
+                Err(error) => {
+                    // The login may still be good. Keep trying instead of asking for it again.
+                    this.offline = Some(format!("{error:#}").into());
+                    cx.notify();
+                    cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_secs(10)).await;
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if this.session.is_none() && this.login.is_none() {
+                                this.resume(server, window, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn show_login(&mut self, error: Option<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_session();
+        let server = self.settings.server.clone();
+        let view = cx.new(|cx| LoginView::new(server, error, window, cx));
+        let events = cx.subscribe_in(&view, window, |this, _, SignedIn(client, me), window, cx| {
+            raise(window, cx);
+            this.start(client.clone(), me.clone(), window, cx);
+        });
+        self.login = Some((view, events));
+        cx.notify();
+    }
+
+    fn end_session(&mut self) {
+        self.session = None;
+        *self.images.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.poll = None;
+        self.lists = None;
+        self.lists_loading = false;
+        self.live = None;
+        self.palette = None;
+        self.notifications.clear();
+        self.previews.clear();
+        self.waiting.clear();
+        self.talks = Arc::default();
+        self.offline = None;
+        (self.read, self.pulls, self.issues, self.repos) = (None, None, None, None);
+        self.tabs.clear();
+        self.closed.clear();
+        self.active = None;
+    }
+
+    fn start(&mut self, client: Arc<Client>, me: User, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.server.as_ref() != Some(&client.base) {
+            self.settings.server = Some(client.base.clone());
+            self.settings.tabs.clear();
+            self.settings.active_tab = None;
+            self.settings.seen = None;
+            self.settings.hidden.clear();
+        }
+        *self.images.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(client.clone());
+        self.session = Some(Session { client, me });
+        self.login = None;
+        self.offline = None;
+        self.tabs = self
+            .settings
+            .tabs
+            .iter()
+            .map(|subject| Tab { subject: subject.clone(), page: None, _events: None })
+            .collect();
+        self.active = None;
+        if let Some(index) = self.settings.active_tab.filter(|index| *index < self.tabs.len()) {
+            self.activate(index, Jump::Top, window, cx);
+        }
+        self.focus.focus(window, cx);
+        self.save();
+        self.load_lists(cx);
+        self.live = Some(cx.spawn(async move |this, cx| {
+            for look in 1_usize.. {
+                cx.background_executor().timer(LIVE).await;
+                let full = look.is_multiple_of(LOOKS_PER_READ);
+                if this.update(cx, |this, cx| this.watch(full, cx)).is_err() {
+                    return;
+                }
+            }
+        }));
+        self.poll = Some(cx.spawn_in(window, async move |this, cx| {
+            for round in 0_usize.. {
+                if round > 0 && round.is_multiple_of(POLLS_PER_LIST) {
+                    let _ = this.update(cx, |this, cx| this.load_lists(cx));
+                }
+                let Ok(Some(job)) = this.update(cx, |this, cx| {
+                    let client = this.session.as_ref()?.client.clone();
+                    Some(cx.background_executor().spawn(async move { client.notifications(false) }))
+                }) else {
+                    return;
+                };
+                let result = job.await;
+                if this.update_in(cx, |this, window, cx| this.polled(result, window, cx)).is_err() {
+                    return;
+                }
+                cx.background_executor().timer(POLL).await;
+            }
+        }));
+        cx.notify();
+    }
+
+    fn watch(&mut self, full: bool, cx: &mut Context<Self>) {
+        if let Some(Page::Issue(view)) = self.active.and_then(|index| self.tabs[index].page.as_ref()) {
+            view.update(cx, |view, cx| view.watch(full, cx));
+        }
+    }
+
+    /// Turn the refresh arrows until everything is there, always ending a whole turn.
+    fn turn(&mut self, cx: &mut Context<Self>) {
+        if self.spin.is_some() {
+            return;
+        }
+        self.turns += 1;
+        self.spin = Some(self.turns);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TURN).await;
+                let again = this.update(cx, |this, cx| {
+                    let page = this.active.and_then(|index| this.tabs[index].page.as_ref());
+                    let busy = this.lists_loading
+                        || match page {
+                            Some(Page::Issue(view)) => view.read(cx).loading(),
+                            Some(Page::Repo(view)) => view.read(cx).loading(),
+                            None => false,
+                        };
+                    this.turns += 1;
+                    this.spin = busy.then_some(this.turns);
+                    cx.notify();
+                    busy
+                });
+                if !again.unwrap_or(false) {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn save(&mut self) {
+        self.settings.tabs = self.tabs.iter().map(|tab| tab.subject.clone()).collect();
+        self.settings.active_tab = self.active;
+        self.settings.save();
+    }
+
+    fn failed(&mut self, error: &anyhow::Error, window: &mut Window, cx: &mut Context<Self>) {
+        if error.is::<SignedOut>() {
+            self.show_login(Some(error.to_string().into()), window, cx);
+        } else {
+            self.offline = Some(format!("{error:#}").into());
+        }
+        cx.notify();
+    }
+
+    fn polled(
+        &mut self,
+        result: anyhow::Result<Vec<Notification>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let list = match result {
+            Ok(list) => list,
+            Err(error) => return self.failed(&error, window, cx),
+        };
+        self.offline = None;
+        let stamps: HashMap<i64, String> = list.iter().map(|item| (item.id, item.stamp())).collect();
+        // The first run only remembers, it does not announce everything at once.
+        let fresh: Vec<Notification> = match &self.settings.seen {
+            None => Vec::new(),
+            Some(seen) => list
+                .iter()
+                .filter(|item| item.unread && seen.get(&item.id) != stamps.get(&item.id))
+                .cloned()
+                .collect(),
+        };
+        if self.settings.seen.as_ref() != Some(&stamps) {
+            self.settings.seen = Some(stamps);
+            self.settings.save();
+        }
+        self.notifications = list;
+        self.fill_previews();
+
+        // Somebody looking at the page already sees the news. Everybody else gets told.
+        let watched =
+            self.active.filter(|_| window.is_window_active()).map(|index| self.tabs[index].subject.clone());
+        let mut announce = Vec::new();
+        if !fresh.is_empty() {
+            self.load_lists(cx);
+        }
+        for item in fresh {
+            let Some(target) = item.target() else {
+                announce.push(item);
+                continue;
+            };
+            for tab in self.tabs.iter().filter(|tab| tab.subject.same(&target)) {
+                if let Some(Page::Issue(view)) = &tab.page {
+                    view.update(cx, |view, cx| view.refresh(cx));
+                }
+            }
+            if watched.as_ref().is_some_and(|subject| subject.same(&target)) {
+                self.mark_read(item.id, window, cx);
+            } else {
+                announce.push(item);
+            }
+        }
+        self.fetch_previews(announce, window, cx);
+        cx.notify();
+    }
+
+    fn fill_previews(&mut self) {
+        for item in self.notifications.iter_mut().chain(self.read.iter_mut().flatten()) {
+            if item.preview.is_none() {
+                item.preview = self.previews.get(&(item.id, item.stamp())).cloned();
+            }
+        }
+    }
+
+    /// Fetch the newest comments, then announce. A notification without its text helps nobody.
+    fn fetch_previews(&mut self, announce: Vec<Notification>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        let (client, me) = (session.client.clone(), session.me.login.clone());
+        let mut wanted = announce.clone();
+        wanted.extend(
+            self.notifications
+                .iter()
+                .chain(self.read.iter().flatten())
+                .filter(|item| item.preview.is_none() && !announce.iter().any(|other| other.id == item.id))
+                .take(30)
+                .cloned(),
+        );
+        if wanted.is_empty() {
+            return;
+        }
+        let job = cx.background_executor().spawn(async move {
+            wanted
+                .iter()
+                .filter_map(|item| Some(((item.id, item.stamp()), client.preview(item, &me)?)))
+                .collect::<Vec<_>>()
+        });
+        let clicked = self.clicked.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let previews = job.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.previews.extend(previews);
+                this.fill_previews();
+                for item in announce.iter().take(5) {
+                    notify::show(
+                        announcement(item, this.previews.get(&(item.id, item.stamp()))),
+                        clicked.clone(),
+                    );
+                }
+                if announce.len() > 5 {
+                    let title = format!(
+                        "{} {}",
+                        announce.len() - 5,
+                        t("weitere neue Benachrichtigungen", "more new notifications")
+                    );
+                    let click = Click { id: 0, place: None };
+                    notify::show(Announcement { click, title, body: String::new() }, clicked.clone());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_lists(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        let (client, me, talks) = (session.client.clone(), session.me.login.clone(), self.talks.clone());
+        let show_read = self.show_read;
+        let job = cx.background_executor().spawn(async move {
+            std::thread::scope(|scope| {
+                let search = |filter: &'static str| {
+                    let client = &client;
+                    scope.spawn(move || client.search(Kind::Issue, filter))
+                };
+                let issues = [
+                    (t("Dir zugewiesen", "Assigned to you"), search("assigned")),
+                    (t("Von dir", "By you"), search("created")),
+                    (t("Du wurdest erwähnt", "You were mentioned"), search("mentioned")),
+                ];
+                let read = show_read.then(|| scope.spawn(|| client.notifications(true)));
+                let repos = client.repos().ok();
+                let pulls = client.pulls(&me, repos.as_deref().unwrap_or_default(), &talks).ok();
+                // `None` keeps what is on screen when a request fails.
+                let issues = issues
+                    .into_iter()
+                    .map(|(title, job)| Some((title, job.join().ok()?.ok()?)))
+                    .collect::<Option<Groups>>();
+                (pulls, issues, repos, read.and_then(|job| job.join().ok()?.ok()))
+            })
+        });
+        self.lists_loading = true;
+        self.lists = Some(cx.spawn(async move |this, cx| {
+            let (pulls, issues, repos, read) = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.lists_loading = false;
+                // Without the repositories the list of open conversations would have holes.
+                if let Some(pulls) = pulls.filter(|_| repos.is_some()) {
+                    this.waiting = pulls.waiting;
+                    this.pulls = Some(vec![
+                        (t("Dein Review ist gefragt", "Your review is requested"), pulls.requested),
+                        (t("Von dir", "By you"), pulls.created),
+                        (t("Dir zugewiesen", "Assigned to you"), pulls.assigned),
+                        (t("Du bist beteiligt", "You're involved"), pulls.involved),
+                    ]);
+                }
+                this.issues = issues.or(this.issues.take());
+                this.repos = repos.or(this.repos.take());
+                this.read = read.or(this.read.take());
+                this.fill_previews();
+                cx.notify();
+            });
+        }));
+    }
+
+    fn open_click(&mut self, click: Click, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.is_none() {
+            return;
+        }
+        match click.place {
+            // To the message the notification was about, even if there are newer ones by now.
+            Some((subject, event)) => {
+                self.open(subject, event.map_or(Jump::News, Jump::Comment), window, cx);
+                self.mark_read(click.id, window, cx);
+            }
+            None => self.open_notification(click.id, window, cx),
+        }
+    }
+
+    fn open_notification(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let item =
+            self.notifications.iter().chain(self.read.iter().flatten()).find(|item| item.id == id).cloned();
+        let Some(item) = item else {
+            // The collective notification, or one that was read elsewhere in the meantime.
+            self.section = Section::Inbox;
+            cx.notify();
+            return;
+        };
+        match item.target() {
+            Some(subject) => {
+                let event = item.preview.as_ref().and_then(|preview| preview.event);
+                self.open(subject, event.map_or(Jump::News, Jump::Comment), window, cx);
+            }
+            None => {
+                let url = if item.subject.html_url.is_empty() {
+                    self.session.as_ref().map(|s| format!("{}/{}", s.client.base, item.repository.full_name))
+                } else {
+                    Some(item.subject.html_url.clone())
+                };
+                if let Some(url) = url {
+                    cx.open_url(&url);
+                }
+            }
+        }
+        if item.unread {
+            self.mark_read(id, window, cx);
+        }
+    }
+
+    fn mark_read(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        let client = session.client.clone();
+        for item in self.read.iter_mut().flatten().filter(|item| item.id == id) {
+            item.unread = false;
+        }
+        self.notifications.retain(|item| item.id != id);
+        let job = cx.background_executor().spawn(async move { client.mark_read(id) });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Err(error) = job.await {
+                let _ = this.update_in(cx, |this, window, cx| this.failed(&error, window, cx));
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn mark_all_read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        // Only what is on screen: something newer must not disappear unseen.
+        let Some(until) = self.notifications.iter().map(|item| item.updated_at).max() else { return };
+        let client = session.client.clone();
+        let job = cx.background_executor().spawn(async move {
+            client.mark_all_read(until)?;
+            client.notifications(false)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = job.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(list) => {
+                    this.notifications = list;
+                    this.fill_previews();
+                    this.load_lists(cx);
+                    cx.notify();
+                }
+                Err(error) => this.failed(&error, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn open(&mut self, subject: Subject, jump: Jump, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette = None;
+        // A repository tab was only the way here. The pull request takes its place.
+        let way = self.active.filter(|index| {
+            let from = &self.tabs[*index].subject;
+            subject.number > 0 && from.number == 0 && from.repo.eq_ignore_ascii_case(&subject.repo)
+        });
+        if let Some(mut index) = self.tabs.iter().position(|tab| tab.subject.same(&subject)) {
+            if let Some(way) = way {
+                self.tabs.remove(way);
+                index -= usize::from(way < index);
+            }
+            return self.activate(index, jump, window, cx);
+        }
+        if let Some(way) = way {
+            self.tabs[way] = Tab { subject, page: None, _events: None };
+            return self.activate(way, jump, window, cx);
+        }
+        let index = self.active.map_or(self.tabs.len(), |active| active + 1);
+        self.tabs.insert(index, Tab { subject, page: None, _events: None });
+        self.activate(index, jump, window, cx);
+    }
+
+    fn activate(&mut self, index: usize, mut jump: Jump, window: &mut Window, cx: &mut Context<Self>) {
+        // News in a tab: go there, and they count as read, however the tab was reached.
+        let news = self.tabs.get(index).and_then(|tab| {
+            let same = |item: &&Notification| item.target().is_some_and(|target| target.same(&tab.subject));
+            self.notifications.iter().filter(|item| item.unread).find(same).cloned()
+        });
+        if let Some(item) = news {
+            if jump == Jump::Top {
+                jump = Jump::News;
+            }
+            self.mark_read(item.id, window, cx);
+        }
+        let (Some(session), Some(tab)) = (&self.session, self.tabs.get_mut(index)) else { return };
+        if let (Some(Page::Issue(view)), true) = (&tab.page, jump != Jump::Top) {
+            view.update(cx, |view, cx| view.jump_to(jump, cx));
+        } else if let Some(Page::Issue(view)) = &tab.page {
+            // It may have been a while since this tab was looked at.
+            view.update(cx, |view, cx| view.watch(true, cx));
+        } else if tab.page.is_none() {
+            let (client, subject, me) =
+                (session.client.clone(), tab.subject.clone(), session.me.login.clone());
+            if subject.number == 0 {
+                tab.page = Some(Page::Repo(cx.new(|cx| RepoView::new(client, subject.repo, cx))));
+            } else {
+                let view = cx.new(|cx| IssueView::new(client, subject, me, jump, window, cx));
+                tab._events = Some(cx.subscribe_in(&view, window, Self::issue_event));
+                tab.page = Some(Page::Issue(view));
+            }
+        }
+        self.active = Some(index);
+        self.tab_scroll.scroll_to_item(index);
+        self.focus.focus(window, cx);
+        self.save();
+        cx.notify();
+    }
+
+    fn issue_event(
+        &mut self,
+        view: &Entity<IssueView>,
+        event: &IssueEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            IssueEvent::Subject(subject) => {
+                let tab = self
+                    .tabs
+                    .iter_mut()
+                    .find(|tab| matches!(&tab.page, Some(Page::Issue(page)) if page == view));
+                if let Some(tab) = tab
+                    && tab.subject != *subject
+                {
+                    tab.subject = subject.clone();
+                    self.save();
+                    cx.notify();
+                }
+            }
+            IssueEvent::SignedOut => self.show_login(Some(SignedOut.to_string().into()), window, cx),
+            IssueEvent::Changed => self.load_lists(cx),
+        }
+    }
+
+    fn close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.closed.push(self.tabs.remove(index).subject);
+        self.active = match self.active {
+            Some(active) if active > index => Some(active - 1),
+            Some(active) if active == index => {
+                (!self.tabs.is_empty()).then(|| index.min(self.tabs.len() - 1))
+            }
+            other => other,
+        };
+        match self.active {
+            Some(active) => self.activate(active, Jump::Top, window, cx),
+            None => {
+                self.focus.focus(window, cx);
+                self.save();
+                cx.notify();
+            }
+        }
+    }
+
+    fn step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(active) = self.active {
+            let next = (active as isize + by).rem_euclid(self.tabs.len() as isize);
+            self.activate(next as usize, Jump::Top, window, cx);
+        }
+    }
+
+    pub fn open_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.session.as_ref().and_then(|session| session.client.parse_link(url));
+        match target {
+            Some((mut subject, comment)) => {
+                subject.title = subject.path();
+                self.open(subject, comment.map_or(Jump::Top, Jump::Comment), window, cx);
+            }
+            // Comments are written by other people: hand over web and mail links, nothing else.
+            None if ["https://", "http://", "mailto:"].iter().any(|scheme| url.starts_with(scheme)) => {
+                cx.open_url(url)
+            }
+            None => {}
+        }
+    }
+
+    fn url(&self, spot: &Spot) -> Option<String> {
+        self.session.as_ref().map(|session| format!("{}/{}", session.client.base, spot.path()))
+    }
+
+    fn say(&mut self, text: impl Into<SharedString>, error: bool, cx: &mut Context<Self>) {
+        self.notice = Some((text.into(), error));
+        let time = Duration::from_secs(if error { 15 } else { 5 });
+        self.notice_end = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(time).await;
+            let _ = this.update(cx, |this, cx| {
+                this.notice = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Opens a draft in T3 Code, or with `run` a thread that starts right away.
+    fn hand_over(&mut self, mut spot: Spot, run: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(url), Some(session)) = (self.url(&spot), &self.session) else { return };
+        if self.handing_over.iter().any(|other| other.same(&spot)) {
+            return;
+        }
+        let subject = &mut spot.subject;
+        if subject.title.is_empty() {
+            subject.title = subject.path();
+        }
+        let server = session.client.base.clone();
+        let chosen = self.settings.folders.get(&subject.repo).filter(|folder| folder.is_dir()).cloned();
+        self.handing_over.push(spot.clone());
+        self.say(t("T3 Code wird geöffnet…", "Opening T3 Code…"), false, cx);
+        let job = cx.background_executor().spawn({
+            let spot = spot.clone();
+            async move {
+                let subject = &spot.subject;
+                let folder = chosen.or_else(|| t3::find_folder(&subject.repo, &server));
+                let folder = folder.as_deref();
+                if !run {
+                    return Ok(Some(t3::draft(&t3::question(&spot, &url, folder), folder)));
+                }
+                // Working needs the code. Without a clone the user is asked where it is.
+                let Some(folder) = folder else { return Ok(None) };
+                let title = format!("{}#{}: {}", subject.repo, subject.number, subject.title);
+                t3::start(&t3::order(&spot, &url, Some(folder)), folder, &title).map(Some)
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result: anyhow::Result<Option<String>> = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.handing_over.retain(|other| !other.same(&spot));
+                match result {
+                    Ok(Some(link)) => {
+                        cx.open_url(&link);
+                        focus_window("class:com.t3tools.T3Code".into(), cx);
+                        let text = if run {
+                            t("Der Agent arbeitet in T3 Code.", "The agent is working in T3 Code.")
+                        } else {
+                            t("Der Entwurf liegt in T3 Code.", "The draft is in T3 Code.")
+                        };
+                        this.say(text, false, cx);
+                    }
+                    Ok(None) => this.pick_folder(spot, true, window, cx),
+                    Err(error) => this.say(format!("{error:#}"), true, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// `then_run` goes on with "Do in T3 Code" once a folder is chosen.
+    fn pick_folder(&mut self, spot: Spot, then_run: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let question = format!("{} {}", t("Lokaler Klon von", "Local clone of"), spot.subject.repo);
+        self.say(question.clone(), false, cx);
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(question.into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = picked.await;
+            let _ = this.update_in(cx, |this, window, cx| match picked {
+                Ok(Ok(Some(folders))) => {
+                    let Some(folder) = folders.into_iter().next() else { return };
+                    this.say(format!("{}: {}", spot.subject.repo, folder.display()), false, cx);
+                    this.settings.folders.insert(spot.subject.repo.clone(), folder);
+                    this.save();
+                    if then_run {
+                        this.hand_over(spot, true, window, cx);
+                    }
+                }
+                Ok(Err(error)) => this.say(format!("{error:#}"), true, cx),
+                _ => {}
+            });
+        })
+        .detach();
+    }
+
+    /// Out of the inbox until somebody says something new.
+    fn put_aside(&mut self, subject: &Subject, window: &mut Window, cx: &mut Context<Self>) {
+        for item in self.waiting.iter().filter(|item| item.issue.subject("").same(subject)) {
+            self.settings.hidden.insert(subject.path(), item.stamp());
+        }
+        let read: Vec<i64> = self
+            .notifications
+            .iter()
+            .filter(|item| item.target().is_some_and(|target| target.same(subject)))
+            .map(|item| item.id)
+            .collect();
+        for id in read {
+            self.mark_read(id, window, cx);
+        }
+        self.save();
+        cx.notify();
+    }
+
+    pub fn act(&mut self, action: &dyn Action, window: &mut Window, cx: &mut Context<Self>) {
+        let any = action.as_any();
+        if any.is::<Quit>() {
+            return cx.quit();
+        }
+        if self.session.is_none() {
+            return;
+        }
+        if let Some(OpenLink(url)) = any.downcast_ref() {
+            self.open_link(url, window, cx);
+        } else if let Some(OpenSubject(subject)) = any.downcast_ref() {
+            self.open(subject.clone(), Jump::Top, window, cx);
+        } else if let Some(AskT3(spot)) = any.downcast_ref() {
+            self.hand_over(spot.clone(), false, window, cx);
+        } else if let Some(RunT3(spot)) = any.downcast_ref() {
+            self.hand_over(spot.clone(), true, window, cx);
+        } else if let Some(PickFolder(subject)) = any.downcast_ref() {
+            self.pick_folder(subject.into(), false, window, cx);
+        } else if let Some(PutAside(subject)) = any.downcast_ref() {
+            self.put_aside(subject, window, cx);
+        } else if let Some(CopyLink(spot)) = any.downcast_ref() {
+            if let Some(url) = self.url(spot) {
+                cx.write_to_clipboard(ClipboardItem::new_string(url));
+                self.say(t("Link kopiert", "Link copied"), false, cx);
+            }
+        } else if let Some(CopyText(text)) = any.downcast_ref() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+            self.say(t("Text kopiert", "Text copied"), false, cx);
+        } else if let Some(OpenWeb(spot)) = any.downcast_ref() {
+            if let Some(url) = self.url(spot) {
+                cx.open_url(&url);
+            }
+        } else if let Some(GoToTab(index)) = any.downcast_ref() {
+            self.activate(*index, Jump::Top, window, cx);
+        } else if any.is::<TogglePalette>() {
+            self.toggle_palette(window, cx);
+        } else if any.is::<PaletteUp>() {
+            self.palette_step(-1, cx);
+        } else if any.is::<PaletteDown>() {
+            self.palette_step(1, cx);
+        } else if any.is::<CloseTab>() {
+            if let Some(active) = self.active {
+                self.close(active, window, cx);
+            }
+        } else if any.is::<ReopenTab>() {
+            if let Some(subject) = self.closed.pop() {
+                self.open(subject, Jump::Top, window, cx);
+            }
+        } else if any.is::<NextTab>() {
+            self.step(1, window, cx);
+        } else if any.is::<PreviousTab>() {
+            self.step(-1, window, cx);
+        } else if any.is::<Refresh>() {
+            self.refresh(window, cx);
+        } else if any.is::<ShowInbox>() {
+            self.section = Section::Inbox;
+        } else if any.is::<ShowPulls>() {
+            self.section = Section::Pulls;
+        } else if any.is::<ShowIssues>() {
+            self.section = Section::Issues;
+        } else if any.is::<ShowRepos>() {
+            self.section = Section::Repos;
+        } else if any.is::<ToggleTheme>() {
+            self.settings.light = !self.settings.light;
+            theme::apply(!self.settings.light, cx);
+            for tab in &self.tabs {
+                if let Some(Page::Issue(view)) = &tab.page {
+                    view.update(cx, |view, cx| view.theme_changed(cx));
+                }
+            }
+            self.save();
+        } else if any.is::<SignOut>() {
+            if let Some(server) = &self.settings.server {
+                store::delete_tokens(server);
+            }
+            self.settings = Settings {
+                server: self.settings.server.clone(),
+                light: self.settings.light,
+                side_width: self.settings.side_width,
+                folders: self.settings.folders.clone(),
+                ..Settings::default()
+            };
+            self.settings.save();
+            self.show_login(None, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active.and_then(|index| self.tabs[index].page.as_ref()) {
+            Some(Page::Issue(view)) => view.update(cx, |view, cx| view.refresh(cx)),
+            Some(Page::Repo(view)) => view.update(cx, |view, cx| view.refresh(cx)),
+            None => {}
+        }
+        self.load_lists(cx);
+        self.turn(cx);
+        let Some(session) = &self.session else { return };
+        let client = session.client.clone();
+        let job = cx.background_executor().spawn(async move { client.notifications(false) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = job.await;
+            let _ = this.update_in(cx, |this, window, cx| this.polled(result, window, cx));
+        })
+        .detach();
+    }
+
+    fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(palette) = self.palette.take() {
+            palette.before.unwrap_or_else(|| self.focus.clone()).focus(window, cx);
+            return;
+        }
+        let before = window.focused(cx);
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(
+                "PRs, Issues und Repos suchen",
+                "Search pull requests, issues and repositories",
+            ))
+        });
+        input.update(cx, |input, cx| input.focus(window, cx));
+        let _events =
+            cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => this.palette_search(cx),
+                InputEvent::PressEnter { .. } => {
+                    let Some(selected) = this.palette.as_ref().map(|palette| palette.selected) else {
+                        return;
+                    };
+                    if let Some(subject) = this.palette_items(cx).into_iter().nth(selected) {
+                        this.pick(subject, window, cx);
+                    }
+                }
+                _ => {}
+            });
+        self.palette = Some(Palette {
+            input,
+            selected: 0,
+            found: Vec::new(),
+            scroll: ScrollHandle::new(),
+            search: None,
+            before,
+            _events,
+        });
+    }
+
+    /// The address in the search field, if somebody pasted one of this server.
+    fn pasted_link(&self, cx: &App) -> Option<(Subject, Option<i64>)> {
+        let text = self.palette.as_ref()?.input.read(cx).value();
+        self.session.as_ref()?.client.parse_link(text.trim())
+    }
+
+    fn pick(&mut self, subject: Subject, window: &mut Window, cx: &mut Context<Self>) {
+        let comment = self.pasted_link(cx).and_then(|(_, comment)| comment);
+        self.open(subject, comment.map_or(Jump::Top, Jump::Comment), window, cx);
+    }
+
+    fn palette_step(&mut self, by: isize, cx: &mut Context<Self>) {
+        let count = self.palette_items(cx).len();
+        if let Some(palette) = &mut self.palette
+            && count > 0
+        {
+            palette.selected = (palette.selected as isize + by).rem_euclid(count as isize) as usize;
+            palette.scroll.scroll_to_item(palette.selected);
+        }
+    }
+
+    fn palette_search(&mut self, cx: &mut Context<Self>) {
+        let (Some(palette), Some(session)) = (&mut self.palette, &self.session) else { return };
+        palette.selected = 0;
+        let text = palette.input.read(cx).value().trim().to_owned();
+        cx.notify();
+        if text.chars().count() < 2 {
+            palette.found.clear();
+            palette.search = None;
+            return;
+        }
+        let client = session.client.clone();
+        palette.search = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(220)).await;
+            let result = cx.background_executor().spawn(async move { client.search_text(&text) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if let (Some(palette), Ok(found)) = (&mut this.palette, result) {
+                    palette.found = found;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// What is already known comes first, then what the server found.
+    fn palette_items(&self, cx: &App) -> Vec<Subject> {
+        let Some(palette) = &self.palette else { return Vec::new() };
+        if let Some((mut subject, _)) = self.pasted_link(cx) {
+            subject.title = subject.path();
+            return vec![subject];
+        }
+        let query = palette.input.read(cx).value().to_lowercase();
+        let words: Vec<&str> = query.split_whitespace().collect();
+        let groups = self.pulls.iter().chain(&self.issues).flatten();
+        let known = self
+            .tabs
+            .iter()
+            .map(|tab| tab.subject.clone())
+            .chain(self.notifications.iter().filter_map(Notification::target))
+            .chain(groups.flat_map(|(_, issues)| issues.iter().map(|issue| issue.subject(""))))
+            .chain(self.repos.iter().flatten().map(repo_subject))
+            .filter(|subject| {
+                let text = format!("{} #{} {}", subject.repo, subject.number, subject.title).to_lowercase();
+                words.iter().all(|word| text.contains(word))
+            });
+        let mut items: Vec<Subject> = Vec::new();
+        for subject in known.chain(palette.found.iter().map(|issue| issue.subject(""))) {
+            if !items.iter().any(|item| item.same(&subject)) {
+                items.push(subject);
+            }
+        }
+        items.truncate(40);
+        items
+    }
+
+    fn title_bar(&self, session: &Session, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let me = session.me.clone();
+        let light = self.settings.light;
+        TitleBar::new()
+            .h(px(44.))
+            .on_close_window(|_, _, cx| cx.quit())
+            .child(
+                h_flex()
+                    .gap(px(10.))
+                    .w(px(220.))
+                    .child(icon("amboso").size(px(20.)).text_color(c(p().accent)))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Amboso"))
+                    .when(self.offline.is_some(), |this| {
+                        let reason = self.offline.clone().unwrap_or_default();
+                        this.child(
+                            meta(t("Keine Verbindung", "No connection"))
+                                .id("offline")
+                                .text_color(c(p().amber))
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(reason.clone())
+                                        .build(window, cx)
+                                }),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .id("search")
+                    .w(px(420.))
+                    .h(px(30.))
+                    .px(px(10.))
+                    .gap(px(8.))
+                    .rounded(px(6.))
+                    .bg(c(p().surface))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(c(p().row_hover)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(icon("search"))
+                    .child(div().flex_1().text_color(c(p().text_muted)).child(t("Suchen", "Search")))
+                    .child(meta("Ctrl K"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_palette(window, cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                h_flex()
+                    .w(px(220.))
+                    .pr(px(12.))
+                    .gap(px(6.))
+                    .justify_end()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        icon_button(
+                            "theme",
+                            if light { "moon" } else { "sun" },
+                            if light { t("Dunkel", "Dark") } else { t("Hell", "Light") },
+                        )
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleTheme), cx)),
+                    )
+                    .child(
+                        icon_button("sign-out", "sign-out", t("Abmelden", "Sign out"))
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(SignOut), cx)),
+                    )
+                    .child(avatar(&me, 26.)),
+            )
+    }
+
+    fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let unread = self
+            .entries(&self.notifications)
+            .iter()
+            .filter(|entry| match entry {
+                Entry::Title(_) => false,
+                Entry::Waiting(..) => true,
+                Entry::News(index) => self.notifications[*index].unread,
+            })
+            .count();
+        let items = [
+            (Section::Inbox, "inbox", t("Eingang", "Inbox"), unread),
+            (Section::Pulls, "git-pull-request", "Pulls", 0),
+            (Section::Issues, "issue-opened", "Issues", 0),
+            (Section::Repos, "repo", "Repos", 0),
+        ];
+        v_flex().w(px(RAIL)).flex_none().px(px(6.)).gap(px(4.)).children(items.into_iter().map(
+            |(section, name, label, count)| {
+                let active = self.section == section;
+                let color = c(if active { p().accent_text } else { p().text_muted });
+                v_flex()
+                    .id(name)
+                    .relative()
+                    .items_center()
+                    .py(px(9.))
+                    .gap(px(5.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .when(active, |this| this.bg(c(p().raised)))
+                    .when(!active, |this| this.hover(|style| style.bg(c(p().surface))))
+                    .child(icon(name).size(px(20.)).text_color(color))
+                    .child(div().text_size(px(11.)).line_height(px(14.)).text_color(color).child(label))
+                    .when(count > 0, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top(px(3.))
+                                // Grows away from the icon, so three digits do not hide it.
+                                .left(px(31.))
+                                .min_w(px(17.))
+                                .h(px(17.))
+                                .px(px(3.))
+                                .rounded_full()
+                                .bg(c(p().accent))
+                                .text_color(c(p().on_accent))
+                                .text_size(px(10.5))
+                                .line_height(px(17.))
+                                .text_center()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(if count > 99 { "99+".into() } else { count.to_string() }),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.section = section;
+                        cx.notify();
+                    }))
+            },
+        ))
+    }
+
+    fn side_width(&self, window: &Window) -> Pixels {
+        let room = f32::from(window.viewport_size().width) - RAIL - MAIN_MIN;
+        px(self.settings.side_width.unwrap_or(SIDE).min(room).max(SIDE_MIN))
+    }
+
+    /// The gap between list and tab. Drag it, or click it twice for the normal width.
+    fn side_edge(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        h_flex()
+            .id("side-edge")
+            .group("side-edge")
+            .w(px(6.))
+            .h_full()
+            .flex_none()
+            .justify_center()
+            .cursor_col_resize()
+            .child(
+                div()
+                    .w(px(2.))
+                    .h(px(48.))
+                    .rounded_full()
+                    .group_hover("side-edge", |style| style.bg(c(p().border_strong))),
+            )
+            .on_drag(SideEdge, |_, _, _, cx| cx.new(|_| Nothing))
+            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                if event.click_count() == 2 {
+                    this.settings.side_width = None;
+                    cx.notify();
+                }
+                this.save();
+            }))
+    }
+
+    fn side(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let title = match self.section {
+            Section::Inbox => t("Eingang", "Inbox"),
+            Section::Pulls => "Pull Requests",
+            Section::Issues => "Issues",
+            Section::Repos => t("Repositorys", "Repositories"),
+        };
+        let me = self.session.as_ref().map_or("", |session| &session.me.login);
+        let current = self.active.map(|index| self.tabs[index].subject.clone());
+        let is_current = |subject: &Subject| current.as_ref().is_some_and(|current| current.same(subject));
+        let body: Vec<AnyElement> = match self.section {
+            Section::Inbox => Vec::new(),
+            Section::Pulls => groups(self.pulls.as_ref(), me, &is_current),
+            Section::Issues => groups(self.issues.as_ref(), me, &is_current),
+            Section::Repos => match &self.repos {
+                None => vec![empty(t("Lädt…", "Loading…")).into_any_element()],
+                Some(repos) if repos.is_empty() => {
+                    vec![
+                        empty(t("Du hast noch keine Repositorys.", "You have no repositories yet."))
+                            .into_any_element(),
+                    ]
+                }
+                Some(repos) => repos
+                    .iter()
+                    .enumerate()
+                    .map(|(index, repo)| {
+                        let subject = repo_subject(repo);
+                        let menu = subject.clone();
+                        let open = repo.open_pr_counter;
+                        list_row(index, is_current(&subject))
+                            .child(icon(if repo.private { "lock" } else { "repo" }).mt(px(2.)))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().truncate().child(repo.full_name.clone()))
+                                    .when(!repo.description.is_empty(), |this| {
+                                        this.child(meta_box().truncate().child(repo.description.clone()))
+                                    }),
+                            )
+                            .when(open > 0, |this| {
+                                this.child(
+                                    h_flex()
+                                        .gap(px(4.))
+                                        .pt(px(2.))
+                                        .child(icon("git-pull-request").size(px(14.)))
+                                        .child(meta(open.to_string())),
+                                )
+                            })
+                            .on_click(move |_, window, cx| {
+                                window.dispatch_action(Box::new(OpenSubject(subject.clone())), cx);
+                            })
+                            .context_menu(move |this, _, _| subject_menu(this, &menu))
+                            .into_any_element()
+                    })
+                    .collect(),
+            },
+        };
+        v_flex()
+            .w(self.side_width(window))
+            .flex_none()
+            .h_full()
+            .rounded(px(10.))
+            .bg(c(p().surface))
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .flex_none()
+                    .h(px(52.))
+                    .pl(px(18.))
+                    .pr(px(10.))
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(17.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .when(self.section == Section::Inbox, |this| {
+                        let show_read = self.show_read;
+                        this.child(
+                            icon_button(
+                                "show-read",
+                                "eye",
+                                if show_read {
+                                    t("Nur ungelesene zeigen", "Show unread only")
+                                } else {
+                                    t("Gelesene auch zeigen", "Show read ones too")
+                                },
+                            )
+                            .when(show_read, |this| this.bg(c(p().raised)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_read = !this.show_read;
+                                this.read = None;
+                                this.load_lists(cx);
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            icon_button(
+                                "read-all",
+                                "check",
+                                t("Alle als gelesen markieren", "Mark all as read"),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| this.mark_all_read(window, cx))),
+                        )
+                    })
+                    .child(
+                        button_box("refresh", t("Aktualisieren", "Refresh"))
+                            .active(|style| style.bg(c(p().border_strong)))
+                            .child(match self.spin {
+                                Some(turn) => icon("sync")
+                                    .with_animation(
+                                        ("turn", turn),
+                                        Animation::new(TURN).with_easing(ease_in_out),
+                                        |arrows, done| {
+                                            arrows
+                                                .with_transformation(Transformation::rotate(percentage(done)))
+                                        },
+                                    )
+                                    .into_any_element(),
+                                None => icon("sync").into_any_element(),
+                            })
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(Refresh), cx)),
+                    ),
+            )
+            .child(if self.section == Section::Inbox {
+                div().flex_1().min_h_0().px(px(8.)).child(self.inbox(cx)).into_any_element()
+            } else {
+                // One scroll position per section.
+                div()
+                    .id(("side", self.section as usize))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(8.))
+                    .pb(px(8.))
+                    .children(body)
+                    .into_any_element()
+            })
+    }
+
+    /// `None` while the read ones are still on their way.
+    fn inbox_items(&self) -> Option<&[Notification]> {
+        if self.show_read { self.read.as_deref() } else { Some(&self.notifications) }
+    }
+
+    /// Who waits for you comes first, then the rest of the news. Nothing is listed twice.
+    fn entries(&self, items: &[Notification]) -> Vec<Entry> {
+        let targets: Vec<Option<Subject>> = items.iter().map(Notification::target).collect();
+        let mut waiting = Vec::new();
+        let mut covered = Vec::new();
+        for (index, item) in self.waiting.iter().enumerate() {
+            let subject = item.issue.subject("");
+            let news: Vec<usize> = (0..items.len())
+                .filter(|index| targets[*index].as_ref().is_some_and(|target| target.same(&subject)))
+                .collect();
+            let unread = news.iter().any(|index| items[*index].unread);
+            let aside = self.settings.hidden.get(&subject.path()) == Some(&item.stamp());
+            if !aside {
+                waiting.push(Entry::Waiting(index, unread));
+                covered.extend(news);
+            }
+        }
+        let news: Vec<Entry> =
+            (0..items.len()).filter(|index| !covered.contains(index)).map(Entry::News).collect();
+        let mut entries = Vec::new();
+        if !waiting.is_empty() {
+            entries.push(Entry::Title(t("Wartet auf deine Antwort", "Waiting for your answer")));
+            entries.append(&mut waiting);
+            if !news.is_empty() {
+                entries.push(Entry::Title(t("Benachrichtigungen", "Notifications")));
+            }
+        }
+        entries.extend(news);
+        entries
+    }
+
+    /// Only the visible rows are built. Somebody back from a holiday has hundreds.
+    fn inbox(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(items) = self.inbox_items() else {
+            return empty(t("Lädt…", "Loading…")).into_any_element();
+        };
+        let entries = self.entries(items);
+        if entries.is_empty() {
+            return empty(t("Nichts Neues.", "Nothing new.")).into_any_element();
+        }
+        let rows: Vec<String> = entries
+            .iter()
+            .map(|entry| match entry {
+                Entry::Title(title) => (*title).to_owned(),
+                Entry::Waiting(index, unread) => {
+                    let item = &self.waiting[*index];
+                    let subject = item.issue.subject("");
+                    format!("{} {} {unread} {}", subject.path(), item.stamp(), subject.title)
+                }
+                Entry::News(index) => {
+                    let item = &items[*index];
+                    format!("{} {} {}", item.id, item.stamp(), item.preview.is_some())
+                }
+            })
+            .collect();
+        self.inbox_entries.replace(entries);
+        if *self.inbox_rows.borrow() != rows {
+            let before = self.inbox_list.logical_scroll_top();
+            self.inbox_list.reset(rows.len());
+            self.inbox_list.scroll_to(before);
+            self.inbox_rows.replace(rows);
+        }
+        list(self.inbox_list.clone(), cx.processor(Self::inbox_row)).size_full().into_any_element()
+    }
+
+    fn inbox_row(&mut self, index: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let entry = self.inbox_entries.borrow().get(index).cloned();
+        match entry {
+            Some(Entry::Title(title)) => meta(title)
+                .px(px(10.))
+                .pt(px(if index == 0 { 0. } else { 18. }))
+                .pb(px(6.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .into_any_element(),
+            Some(Entry::Waiting(index, unread)) => self.waiting_row(index, unread, cx),
+            Some(Entry::News(index)) => self.news_row(index, cx),
+            None => div().into_any_element(),
+        }
+    }
+
+    fn is_active(&self, subject: &Subject) -> bool {
+        self.active.is_some_and(|index| self.tabs[index].subject.same(subject))
+    }
+
+    fn waiting_row(&self, index: usize, unread: bool, cx: &mut Context<Self>) -> AnyElement {
+        let Some(item) = self.waiting.get(index) else { return div().into_any_element() };
+        let subject = item.issue.subject("");
+        let me = self.session.as_ref().map_or("", |session| &session.me.login);
+        // Your own words are not what this waits for.
+        let last = item.last.as_ref().filter(|word| word.login != me);
+        let says = last.map(|word| {
+            let user =
+                User { login: word.login.clone(), avatar_url: word.avatar_url.clone(), ..User::default() };
+            (user, word.text.clone(), word.mention)
+        });
+        let note = item.review.then(|| t("Dein Review ist gefragt", "Your review is requested"));
+        let jump = last.map_or(Jump::Top, |word| Jump::Comment(word.id));
+        let (target, aside, menu) = (subject.clone(), subject.clone(), subject.clone());
+        inbox_card(
+            ("waiting", index),
+            self.is_active(&subject),
+            subject_icon(&subject),
+            subject.repo.clone(),
+            item.time(),
+            numbered(subject.number, &subject.title),
+            unread,
+            note,
+            says,
+        )
+        .on_click(cx.listener(move |this, _, window, cx| this.open(target.clone(), jump, window, cx)))
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(move |this, _, window, cx| this.put_aside(&aside, window, cx)),
+        )
+        .context_menu(move |this, _, _| {
+            subject_menu(this, &menu).separator().menu(
+                t("Ausblenden, bis es etwas Neues gibt", "Hide until something new"),
+                Box::new(PutAside(menu.clone())),
+            )
+        })
+        .into_any_element()
+    }
+
+    fn news_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(item) = self.inbox_items().and_then(|items| items.get(index)) else {
+            return div().into_any_element();
+        };
+        let id = item.id;
+        let target = item.target();
+        let mark = match &target {
+            Some(subject) => subject_icon(subject),
+            None if item.subject.kind == "Commit" => icon("git-commit"),
+            None => icon("repo"),
+        };
+        let title = match &target {
+            Some(subject) => numbered(subject.number, &subject.title),
+            None => div().child(item.subject.title.clone()),
+        };
+        let says = item
+            .preview
+            .as_ref()
+            .map(|preview| (preview.user.clone(), preview.text.clone(), preview.mention));
+        let row = inbox_card(
+            ("notification", id as usize),
+            target.as_ref().is_some_and(|target| self.is_active(target)),
+            mark,
+            item.repository.full_name.clone(),
+            item.updated_at,
+            title,
+            item.unread,
+            None,
+            says,
+        )
+        .on_click(cx.listener(move |this, _, window, cx| this.open_notification(id, window, cx)))
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(move |this, _, window, cx| this.mark_read(id, window, cx)),
+        );
+        match target {
+            Some(subject) => {
+                row.context_menu(move |this, _, _| subject_menu(this, &subject)).into_any_element()
+            }
+            None => row.into_any_element(),
+        }
+    }
+
+    fn tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let shell = cx.entity();
+        let room = super::ROOM.load(std::sync::atomic::Ordering::Relaxed) as f32;
+        let titles = room / self.tabs.len().max(1) as f32 > TAB_TITLE;
+        h_flex()
+            .id("tabs")
+            .flex_none()
+            .w_full()
+            .h(px(40.))
+            .px(px(6.))
+            .gap(px(2.))
+            .border_b_1()
+            .border_color(c(p().border))
+            .overflow_x_scroll()
+            .track_scroll(&self.tab_scroll)
+            .children(self.tabs.iter().enumerate().map(|(index, tab)| {
+                let active = self.active == Some(index);
+                let subject = &tab.subject;
+                // The number stands on its own, so it is still there when the tab gets narrow.
+                let number = (subject.number > 0).then(|| format!("#{}", subject.number));
+                let label = match (subject.number, subject.title.is_empty()) {
+                    (0, _) | (_, true) => subject.repo.clone(),
+                    _ => subject.title.clone(),
+                };
+                let news = self
+                    .notifications
+                    .iter()
+                    .any(|item| item.unread && item.target().is_some_and(|target| target.same(subject)));
+                let tip = SharedString::from(match subject.number {
+                    0 => subject.repo.clone(),
+                    number => format!("{} #{number}  {}", subject.repo, subject.title),
+                });
+                let shell = shell.clone();
+                let menu_subject = subject.clone();
+                let fill = if active { p().raised } else { p().row_hover };
+                h_flex()
+                    .id(("tab", index))
+                    .group("tab")
+                    .relative()
+                    // Like in a browser: all tabs get narrower together, and only then they scroll.
+                    .flex_basis(px(TAB))
+                    .flex_shrink(1.)
+                    .min_w(px(match &number {
+                        // Icon, number, dot or cross.
+                        Some(number) => 54. + 9. * number.len() as f32 + if active { 14. } else { 0. },
+                        None => TAB_TITLE,
+                    }))
+                    .overflow_hidden()
+                    .h(px(30.))
+                    .px(px(8.))
+                    .gap(px(6.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_color(c(if active { p().text } else { p().text_muted }))
+                    .when(active, |this| this.bg(c(p().raised)))
+                    .when(!active, |this| this.hover(|style| style.bg(c(p().row_hover))))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                    .child(subject_icon(subject))
+                    .children(number.map(|number| {
+                        div()
+                            .flex_none()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(if active { p().text } else { p().text_soft }))
+                            .child(number)
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .when(titles || subject.number == 0, |this| this.child(label)),
+                    )
+                    .when(news, |this| {
+                        this.child(div().size(px(7.)).flex_none().rounded_full().bg(c(p().accent)))
+                    })
+                    .child(
+                        div()
+                            .id("close")
+                            .size(px(20.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            // Takes no room in the others, it lies on top of the title.
+                            .when(!active, |this| {
+                                this.absolute()
+                                    .right(px(5.))
+                                    .top(px(5.))
+                                    .bg(c(fill))
+                                    .invisible()
+                                    .group_hover("tab", |style| style.visible())
+                            })
+                            .hover(|style| style.bg(c(p().border_strong)))
+                            .child(icon("x").size(px(14.)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.close(index, window, cx);
+                            })),
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.activate(index, Jump::Top, window, cx)),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, window, cx| this.close(index, window, cx)),
+                    )
+                    .context_menu(move |menu, _, _| {
+                        let item = |label, run: fn(&mut Shell, usize, &mut Window, &mut Context<Shell>)| {
+                            let shell = shell.clone();
+                            PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                shell.update(cx, |shell, cx| run(shell, index, window, cx));
+                            })
+                        };
+                        menu.item(item(t("Schließen", "Close"), Self::close))
+                            .item(item(t("Andere schließen", "Close others"), |shell, index, window, cx| {
+                                let keep = shell.tabs.remove(index);
+                                shell.closed.extend(shell.tabs.drain(..).map(|tab| tab.subject));
+                                shell.tabs.push(keep);
+                                shell.activate(0, Jump::Top, window, cx);
+                            }))
+                            .separator()
+                            .map(|menu| subject_menu(menu, &menu_subject))
+                    })
+            }))
+    }
+
+    fn main(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let page = self.active.and_then(|index| self.tabs[index].page.as_ref());
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .rounded(px(10.))
+            .bg(c(p().surface))
+            .overflow_hidden()
+            .when(!self.tabs.is_empty(), |this| this.child(self.tab_strip(cx)))
+            .child(div().flex_1().min_h_0().w_full().map(|this| match page {
+                Some(Page::Issue(view)) => this.child(view.clone()),
+                Some(Page::Repo(view)) => this.child(view.clone()),
+                None => this.child(welcome()),
+            }))
+    }
+
+    fn palette_view(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let items = self.palette_items(cx);
+        let none = items.is_empty();
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(84.))
+            .bg(black().opacity(0.45))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.toggle_palette(window, cx);
+                    cx.notify();
+                }),
+            )
+            .child(
+                v_flex()
+                    .key_context("Palette")
+                    .w(px(620.))
+                    .max_h(px(520.))
+                    .rounded(px(10.))
+                    .bg(c(p().popup))
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex_none()
+                            .p(px(8.))
+                            .border_b_1()
+                            .border_color(c(p().border_strong))
+                            .child(Input::new(&palette.input).appearance(false).prefix(icon("search"))),
+                    )
+                    .child(
+                        v_flex()
+                            .id("results")
+                            .flex_1()
+                            .min_h_0()
+                            .p(px(6.))
+                            .overflow_y_scroll()
+                            .track_scroll(&palette.scroll)
+                            .when(none, |this| {
+                                this.child(empty(if palette.search.is_some() && palette.found.is_empty() {
+                                    t("Nichts gefunden.", "Nothing found.")
+                                } else {
+                                    t("Tippe, um zu suchen.", "Type to search.")
+                                }))
+                            })
+                            .children(items.into_iter().enumerate().map(|(index, subject)| {
+                                let place = match subject.number {
+                                    0 => String::new(),
+                                    number => format!("{} #{number}", subject.repo),
+                                };
+                                let title = if subject.number == 0 { &subject.repo } else { &subject.title };
+                                h_flex()
+                                    .id(index)
+                                    .flex_none()
+                                    .h(px(36.))
+                                    .px(px(10.))
+                                    .gap(px(10.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .when(index == palette.selected, |this| this.bg(c(p().popup_hover)))
+                                    .hover(|style| style.bg(c(p().popup_hover)))
+                                    .child(subject_icon(&subject))
+                                    .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+                                    .child(meta(place).flex_none())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.pick(subject.clone(), window, cx);
+                                    }))
+                            })),
+                    ),
+            )
+    }
+}
+
+/// One entry of the inbox: where and when, the title, and what was said last.
+#[allow(clippy::too_many_arguments)]
+fn inbox_card(
+    id: impl Into<ElementId>,
+    active: bool,
+    mark: Svg,
+    repo: String,
+    time: chrono::DateTime<chrono::Utc>,
+    title: Div,
+    unread: bool,
+    note: Option<&'static str>,
+    says: Option<(User, String, bool)>,
+) -> Stateful<Div> {
+    let mention = says.as_ref().is_some_and(|(_, _, mention)| *mention);
+    list_row(id, active).child(div().pt(px(2.)).child(mark)).child(
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(2.))
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .child(meta_box().flex_1().min_w_0().truncate().child(repo))
+                    .child(meta(ago(time)).flex_none()),
+            )
+            .child(
+                title
+                    .line_height(px(20.))
+                    .line_clamp(2)
+                    .text_ellipsis()
+                    .text_color(c(if unread { p().text } else { p().text_soft }))
+                    .when(unread, |this| this.font_weight(FontWeight::SEMIBOLD)),
+            )
+            .when_some(note, |this, note| this.child(meta(note)))
+            .when_some(says, |this, (user, text, _)| {
+                this.child(
+                    h_flex().mt(px(2.)).gap(px(6.)).child(avatar(&user, 16.)).child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .text_color(c(p().text_muted))
+                            .child(if text.is_empty() {
+                                user.login.clone()
+                            } else {
+                                format!("{}: {text}", user.login)
+                            }),
+                    ),
+                )
+            })
+            .when(mention, |this| this.child(mention_mark())),
+    )
+}
+
+fn repo_subject(repo: &Repo) -> Subject {
+    Subject { repo: repo.full_name.clone(), title: repo.full_name.clone(), ..Subject::default() }
+}
+
+fn announcement(item: &Notification, preview: Option<&Preview>) -> Announcement {
+    let what = match item.subject.state.as_str() {
+        _ if preview.is_some_and(|preview| preview.mention) => t("Erwähnt dich", "Mentions you"),
+        "merged" => t("Gemergt", "Merged"),
+        "closed" => t("Geschlossen", "Closed"),
+        _ => t("Neu", "New"),
+    };
+    let target = item.target();
+    let place = match &target {
+        Some(subject) => format!("#{} {}", subject.number, subject.repo),
+        None => item.repository.full_name.clone(),
+    };
+    let mut body = item.subject.title.clone();
+    if let Some(preview) = preview.filter(|preview| !preview.text.is_empty()) {
+        let short: String = preview.text.chars().take(140).collect();
+        body.push_str(&format!("\n{}: {short}", preview.user.login));
+    }
+    let event = preview.and_then(|preview| preview.event);
+    let click = Click { id: item.id, place: target.map(|target| (target, event)) };
+    Announcement { click, title: format!("{what}: {place}"), body }
+}
+
+fn groups(groups: Option<&Groups>, me: &str, is_current: &dyn Fn(&Subject) -> bool) -> Vec<AnyElement> {
+    let Some(groups) = groups else {
+        return vec![empty(t("Lädt…", "Loading…")).into_any_element()];
+    };
+    if groups.iter().all(|(_, issues)| issues.is_empty()) {
+        return vec![empty(t("Gerade ist nichts offen.", "Nothing is open right now.")).into_any_element()];
+    }
+    groups
+        .iter()
+        .filter(|(_, issues)| !issues.is_empty())
+        .enumerate()
+        .map(|(group, (title, issues))| {
+            v_flex()
+                .when(group > 0, |this| this.mt(px(18.)))
+                .child(meta(*title).px(px(10.)).pb(px(6.)).font_weight(FontWeight::SEMIBOLD))
+                .children(issues.iter().enumerate().map(|(index, issue)| {
+                    let active = is_current(&issue.subject(""));
+                    issue_row(("issue", group * 1000 + index), issue, "", true, me, active)
+                }))
+                .into_any_element()
+        })
+        .collect()
+}
+
+fn welcome() -> impl IntoElement {
+    let key = |keys: &'static str, what: &'static str| {
+        h_flex().gap(px(16.)).child(meta(keys).w(px(110.)).text_color(c(p().text))).child(meta(what))
+    };
+    div().size_full().flex().items_center().justify_center().child(
+        v_flex()
+            .gap(px(10.))
+            .child(div().pb(px(6.)).text_color(c(p().text_soft)).child(t("Kein Tab offen", "No tab open")))
+            .child(key("Ctrl K", t("Suchen und öffnen", "Search and open")))
+            .child(key("Ctrl Tab", t("Nächster Tab", "Next tab")))
+            .child(key("Ctrl 1 … 9", t("Direkt zu einem Tab", "Straight to a tab")))
+            .child(key("Ctrl W", t("Tab schließen", "Close tab")))
+            .child(key("Ctrl Shift T", t("Tab zurückholen", "Bring a tab back")))
+            .child(key("Alt 1 … 4", t("Eingang, Pulls, Issues, Repos", "Inbox, pulls, issues, repos"))),
+    )
+}
+
+/// Bring the window to the front. Hyprland ignores the usual request from a background app
+/// unless `focus_on_activate` is set, so it is asked directly as well.
+fn raise(window: &mut Window, cx: &mut Context<Shell>) {
+    window.activate_window();
+    focus_window(format!("pid:{}", std::process::id()), cx);
+}
+
+/// `rule` picks the window the way Hyprland does. Does nothing elsewhere.
+fn focus_window(rule: String, cx: &mut Context<Shell>) {
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+        return;
+    }
+    cx.background_executor()
+        .spawn(async move {
+            // Hyprland speaks Lua since 0.55, older ones know the plain words.
+            let lua = format!("hl.dsp.focus({{ window = \"{rule}\" }})");
+            let plain = format!("focuswindow {rule}");
+            for dispatch in [vec![lua.as_str()], plain.split(' ').collect()] {
+                let done = std::process::Command::new("hyprctl").arg("dispatch").args(dispatch).output();
+                if done.is_ok_and(|out| out.stdout.trim_ascii() == b"ok") {
+                    break;
+                }
+            }
+        })
+        .detach();
+}
+
+impl Render for Shell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let base = v_flex()
+            .size_full()
+            .track_focus(&self.focus)
+            .bg(c(p().background))
+            .text_color(c(p().text))
+            .text_size(px(14.))
+            .line_height(px(21.))
+            .font_family(theme::UI_FONT);
+        if let Some((login, _)) = &self.login {
+            return base.child(TitleBar::new().on_close_window(|_, _, cx| cx.quit())).child(login.clone());
+        }
+        let Some(session) = &self.session else {
+            return base.child(TitleBar::new().on_close_window(|_, _, cx| cx.quit())).child(
+                div().flex_1().flex().items_center().justify_center().child(match &self.offline {
+                    Some(error) => v_flex()
+                        .w(px(420.))
+                        .gap(px(12.))
+                        .child(error_line(error.clone()))
+                        .child(meta(t(
+                            "Amboso versucht es alle 10 Sekunden noch einmal.",
+                            "Amboso tries again every 10 seconds.",
+                        )))
+                        .child(
+                            h_flex().child(
+                                Button::new("other-server")
+                                    .h(px(28.))
+                                    .px(px(12.))
+                                    .label(t("Anders anmelden", "Sign in differently"))
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.show_login(None, window, cx)),
+                                    ),
+                            ),
+                        ),
+                    None => empty(t("Verbinde…", "Connecting…")),
+                }),
+            );
+        };
+        let room = window.viewport_size().width - self.side_width(window) - px(RAIL + 12.);
+        super::ROOM.store(f32::from(room).max(0.) as u32, std::sync::atomic::Ordering::Relaxed);
+        base.child(self.title_bar(session, cx))
+            .child(
+                h_flex()
+                    .items_start()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .pr(px(6.))
+                    .pb(px(6.))
+                    .on_drag_move(cx.listener(|this, event: &DragMoveEvent<SideEdge>, _, cx| {
+                        let left = event.event.position.x - event.bounds.left();
+                        // The pointer holds the middle of the gap.
+                        this.settings.side_width =
+                            Some((f32::from(left) - RAIL - 3.).clamp(SIDE_MIN, SIDE_MAX));
+                        cx.notify();
+                    }))
+                    .on_drop(cx.listener(|this, _: &SideEdge, _, _| this.save()))
+                    .child(self.rail(cx))
+                    .child(self.side(window, cx))
+                    .child(self.side_edge(cx))
+                    .child(self.main(cx)),
+            )
+            .children(self.palette.as_ref().map(|palette| self.palette_view(palette, cx)))
+            .children(self.notice.clone().map(|(text, error)| {
+                div().absolute().bottom(px(76.)).left_0().right_0().flex().justify_center().child(
+                    div()
+                        .id("notice")
+                        .occlude()
+                        .max_w(px(560.))
+                        .px(px(14.))
+                        .py(px(9.))
+                        .rounded(px(8.))
+                        .bg(c(p().popup))
+                        .border_1()
+                        .border_color(c(p().border_strong))
+                        .cursor_pointer()
+                        .map(|this| if error { this.child(error_line(text)) } else { this.child(text) })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.notice = None;
+                            cx.notify();
+                        })),
+                )
+            }))
+    }
+}
