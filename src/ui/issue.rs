@@ -26,6 +26,8 @@ use crate::diff::{self, Change, File, FileChange};
 use crate::history::Place;
 use crate::i18n::{ago, t};
 use crate::markdown::{mention_ranges, mentions, prepare};
+use crate::similar::{self, Similar};
+use crate::store::Review;
 use crate::theme::{self, MONO_FONT, c, ca, p};
 
 /// Where a freshly opened tab lands.
@@ -161,9 +163,31 @@ fn differing<T: PartialEq>(old: &[T], new: &[T]) -> (usize, usize, usize) {
     (start, old.len() - end, new.len() - end)
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// How a hunk is shown in the list of changes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Sight {
+    Shown,
+    /// An open remark or the comment being written keeps it on screen.
+    Pinned,
+    /// It repeats what was shown before.
+    Same,
+    /// Hidden by hand, no review needed.
+    Done,
+}
+
+impl Sight {
+    fn hidden(self) -> bool {
+        matches!(self, Sight::Same | Sight::Done)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum DiffRow {
+    /// How much is hidden, above all files.
+    Summary,
     File(usize),
+    /// Hunks of a file in a row that are hidden for the same reason, from the first to the last.
+    Hidden(usize, usize, usize),
     Hunk(usize, usize),
     Line(usize, usize, usize),
     /// Index into `threads`.
@@ -182,6 +206,9 @@ struct Files {
     collapsed: HashSet<usize>,
     threads: Vec<Thread>,
     rows: Vec<DiffRow>,
+    similar: Similar,
+    /// By file, then by hunk.
+    sights: Vec<Vec<Sight>>,
 }
 
 const REACTIONS: [(&str, &str); 8] = [
@@ -226,6 +253,11 @@ pub struct IssueView {
     /// Something was pushed while a comment on a line was being written.
     files_stale: bool,
     diff_list: ListState,
+    /// Changes hidden (or brought back, if false) by hand, by their key.
+    hidden: HashMap<String, bool>,
+    /// Show the hidden ones for now.
+    show_hidden: bool,
+    review: Review,
     commits: Option<Result<Vec<Commit>, SharedString>>,
     commits_load: Option<Task<()>>,
     composer: Entity<TextareaState>,
@@ -393,6 +425,9 @@ impl IssueView {
             files_coming: false,
             files_stale: false,
             diff_list: ListState::new(0, ListAlignment::Top, px(600.)),
+            hidden: place.load_hidden(),
+            show_hidden: false,
+            review: Review::get(cx),
             commits: None,
             commits_load: None,
             composer,
@@ -420,6 +455,25 @@ impl IssueView {
         if self.page == Page::Files {
             self.load_files(cx);
         }
+        cx.notify();
+    }
+
+    /// The settings are different now.
+    pub fn review_changed(&mut self, cx: &mut Context<Self>) {
+        let before = std::mem::replace(&mut self.review, Review::get(cx));
+        if let Some(Ok(state)) = &mut self.files
+            && before.fold_bulky != self.review.fold_bulky
+        {
+            let bulky = (0..state.files.len()).filter(|index| is_bulky(&state.files[*index]));
+            if self.review.fold_bulky {
+                state.collapsed.extend(bulky);
+            } else {
+                bulky.for_each(|index| {
+                    state.collapsed.remove(&index);
+                });
+            }
+        }
+        self.rebuild_diff(cx);
         cx.notify();
     }
 
@@ -685,8 +739,9 @@ impl IssueView {
         self.files_coming = true;
         let job = cx.background_executor().spawn(async move {
             let mut files = diff::parse(&client.diff(&repo, number)?);
+            let similar = similar::find(&files, is_bulky);
             diff::shorten(&mut files);
-            anyhow::Ok(files)
+            anyhow::Ok((files, similar))
         });
         self.files_load = Some(cx.spawn(async move |this, cx| {
             let result = job.await;
@@ -703,19 +758,26 @@ impl IssueView {
                     _ => HashMap::new(),
                 };
                 this.files = Some(match result {
-                    Ok(files) => {
-                        // Lock files and generated code hide what matters.
+                    Ok((files, similar)) => {
                         let collapsed = files
                             .iter()
                             .enumerate()
                             .filter(|(_, file)| {
-                                before.get(&file.path).copied().unwrap_or_else(|| {
-                                    file.added + file.removed > 1500 || is_lock_file(&file.path)
-                                })
+                                before
+                                    .get(&file.path)
+                                    .copied()
+                                    .unwrap_or_else(|| this.review.fold_bulky && is_bulky(file))
                             })
                             .map(|(index, _)| index)
                             .collect();
-                        Ok(Files { files, collapsed, threads: Vec::new(), rows: Vec::new() })
+                        Ok(Files {
+                            files,
+                            collapsed,
+                            threads: Vec::new(),
+                            rows: Vec::new(),
+                            similar,
+                            sights: Vec::new(),
+                        })
                     }
                     Err(error) => Err(format!("{error:#}").into()),
                 });
@@ -783,7 +845,8 @@ impl IssueView {
             }
         }
         state.threads = threads;
-        let rows = diff_rows(state, self.line.as_ref());
+        state.sights = sights(state, self.review, &self.hidden, self.line.as_ref());
+        let rows = diff_rows(state, self.show_hidden, self.line.as_ref());
         // Freshly read files have no rows yet, and the same numbers may mean other lines.
         if state.rows.is_empty() {
             let before = self.diff_list.logical_scroll_top();
@@ -798,6 +861,27 @@ impl IssueView {
             }
         }
         state.rows = rows;
+    }
+
+    /// Hide changes that need no review, or bring them back.
+    fn hide(
+        &mut self,
+        file: usize,
+        hunks: std::ops::RangeInclusive<usize>,
+        hide: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Ok(state)) = &self.files else { return };
+        for hunk in hunks {
+            // What is hidden or pinned already stays as it is, so that hiding a whole file does
+            // not touch the reason why something in it is gone.
+            if state.sights[file][hunk] == Sight::Shown || !hide {
+                self.hidden.insert(state.similar.keys[file][hunk].clone(), hide);
+            }
+        }
+        self.place.save_hidden(&self.hidden);
+        self.rebuild_diff(cx);
+        cx.notify();
     }
 
     fn write_on_line(&mut self, line: Option<LineRef>, window: &mut Window, cx: &mut Context<Self>) {
@@ -1729,6 +1813,8 @@ impl IssueView {
         };
         let names = state.files.iter().enumerate().map(|(index, file)| {
             let (folder, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
+            let sights = &state.sights[index];
+            let nothing_left = !sights.is_empty() && sights.iter().all(|sight| sight.hidden());
             h_flex()
                 .id(index)
                 .gap(px(8.))
@@ -1742,7 +1828,13 @@ impl IssueView {
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().text_size(px(13.)).truncate().child(name.to_owned()))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .when(nothing_left, |this| this.text_color(c(p().text_faint)))
+                                .truncate()
+                                .child(name.to_owned()),
+                        )
                         .when(!folder.is_empty(), |this| {
                             this.child(meta_box().truncate().child(folder.to_owned()))
                         }),
@@ -1790,6 +1882,46 @@ impl IssueView {
         let Some(Ok(state)) = &self.files else { return div().into_any_element() };
         match state.rows.get(index) {
             None => div().into_any_element(),
+            Some(DiffRow::Summary) => {
+                let count = |sight| state.sights.iter().flatten().filter(|one| **one == sight).count();
+                h_flex()
+                    .w_full()
+                    .px(px(14.))
+                    .py(px(9.))
+                    .gap(px(12.))
+                    .child(meta(hidden_summary(count(Sight::Same), count(Sight::Done))))
+                    .child(
+                        quiet_link(
+                            "show-hidden",
+                            if self.show_hidden {
+                                t("Wieder ausblenden", "Hide again")
+                            } else {
+                                t("Alle anzeigen", "Show all")
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_hidden = !this.show_hidden;
+                            this.rebuild_diff(cx);
+                            cx.notify();
+                        })),
+                    )
+                    .into_any_element()
+            }
+            Some(&DiffRow::Hidden(file, first, last)) => h_flex()
+                .id(("hidden", index))
+                .w_full()
+                .px(px(14.))
+                .py(px(7.))
+                .gap(px(8.))
+                .cursor_pointer()
+                .hover(|style| style.bg(c(p().raised)))
+                .child(icon("chevron-right"))
+                .child(
+                    meta(hidden_label(state, self.review, file, first, last)).flex_1().min_w_0().truncate(),
+                )
+                .child(meta(t("Anzeigen", "Show")).flex_none())
+                .on_click(cx.listener(move |this, _, _, cx| this.hide(file, first..=last, false, cx)))
+                .into_any_element(),
             Some(&DiffRow::File(file_index)) => {
                 let file = &state.files[file_index];
                 let collapsed = state.collapsed.contains(&file_index);
@@ -1817,6 +1949,21 @@ impl IssueView {
                             .text_size(px(12.5))
                             .child(name),
                     )
+                    .when(
+                        self.review.hide_by_hand && state.sights[file_index].contains(&Sight::Shown),
+                        |this| {
+                            let last = file.hunks.len() - 1;
+                            this.child(
+                                quiet_link(("hide-file", file_index), t("Ausblenden", "Hide")).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        // The header itself folds the file.
+                                        cx.stop_propagation();
+                                        this.hide(file_index, 0..=last, true, cx);
+                                    }),
+                                ),
+                            )
+                        },
+                    )
                     .when(!file.binary, |this| this.child(diff_size(file.added, file.removed)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(Ok(state)) = &mut this.files
@@ -1828,7 +1975,7 @@ impl IssueView {
                         cx.notify();
                     }));
                 // The list measures its rows without their margins, so space goes inside.
-                div().w_full().when(file_index > 0, |this| this.pt(px(20.))).child(header).into_any_element()
+                div().w_full().when(index > 0, |this| this.pt(px(20.))).child(header).into_any_element()
             }
             Some(&DiffRow::Note(file)) => empty(if state.files[file].binary {
                 t("Binärdatei", "Binary file")
@@ -1837,12 +1984,13 @@ impl IssueView {
             })
             .into_any_element(),
             Some(&DiffRow::Hunk(file, hunk)) => {
+                let (at, sight) = (hunk, state.sights[file][hunk]);
                 let hunk = &state.files[file].hunks[hunk];
                 h_flex()
                     .w_full()
                     .px(px(14.))
                     .py(px(5.))
-                    .font_family(MONO_FONT)
+                    .gap(px(12.))
                     .child(
                         meta(format!(
                             "{} {}  {}",
@@ -1850,9 +1998,24 @@ impl IssueView {
                             hunk.new_start.max(hunk.old_start),
                             hunk.context
                         ))
+                        .font_family(MONO_FONT)
                         .text_color(c(p().text_faint))
+                        .flex_1()
+                        .min_w_0()
                         .truncate(),
                     )
+                    .child(match sight {
+                        Sight::Shown if self.review.hide_by_hand => {
+                            quiet_link(("hide-hunk", index), t("Ausblenden", "Hide"))
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.hide(file, at..=at, true, cx)),
+                                )
+                                .into_any_element()
+                        }
+                        Sight::Shown | Sight::Pinned => div().into_any_element(),
+                        Sight::Same => meta(t("Gleiche Änderung", "Same change")).into_any_element(),
+                        Sight::Done => meta(t("Ausgeblendet", "Hidden")).into_any_element(),
+                    })
                     .into_any_element()
             }
             Some(&DiffRow::Line(file, hunk, line)) => {
@@ -2040,6 +2203,11 @@ fn merge_styles(repo: &crate::api::Repo) -> Vec<(&'static str, &'static str)> {
     .collect()
 }
 
+/// Lock files and generated code hide what matters.
+fn is_bulky(file: &File) -> bool {
+    file.added + file.removed > 1500 || is_lock_file(&file.path)
+}
+
 fn is_lock_file(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     name.ends_with(".lock")
@@ -2069,8 +2237,100 @@ fn diff_size(added: usize, removed: usize) -> Div {
         .child(div().text_color(c(p().red)).child(format!("−{removed}")))
 }
 
-fn diff_rows(state: &Files, writing: Option<&LineRef>) -> Vec<DiffRow> {
+fn is_at(target: &LineRef, line: &diff::Line) -> bool {
+    if target.new > 0 { target.new == line.new } else { line.new == 0 && target.old == line.old }
+}
+
+fn sights(
+    state: &Files,
+    review: Review,
+    by_hand: &HashMap<String, bool>,
+    writing: Option<&LineRef>,
+) -> Vec<Vec<Sight>> {
+    let sight = |f: usize, h: usize| {
+        let file = &state.files[f];
+        let open = state
+            .threads
+            .iter()
+            .filter(|_| review.keep_comments)
+            .filter(|thread| thread.comments.iter().any(|inline| inline.comment.resolver.is_none()))
+            .map(|thread| &thread.line);
+        let mut holding =
+            open.chain(writing).filter(|target| target.path == file.path || target.path == file.old_path);
+        if holding.any(|target| file.hunks[h].lines.iter().any(|line| is_at(target, line))) {
+            return Sight::Pinned;
+        }
+        match by_hand.get(&state.similar.keys[f][h]) {
+            Some(true) if review.hide_by_hand => Sight::Done,
+            // Brought back.
+            Some(false) => Sight::Shown,
+            _ if repeats(state, review, (f, h)).is_empty() => Sight::Shown,
+            _ => Sight::Same,
+        }
+    };
+    let hunks = |f: usize| (0..state.files[f].hunks.len()).map(|h| sight(f, h)).collect();
+    (0..state.files.len()).map(hunks).collect()
+}
+
+/// Where all of a hunk was shown before, as far as the settings care.
+fn repeats(state: &Files, review: Review, hunk: similar::Spot) -> &[similar::Spot] {
+    state.similar.shown(review.hide_same, review.hide_renames, hunk)
+}
+
+fn hidden_summary(same: usize, done: usize) -> String {
+    let all = same + done;
+    let mut text = match all {
+        1 => t("1 Änderung ausgeblendet", "1 change hidden").to_owned(),
+        _ => format!("{all} {}", t("Änderungen ausgeblendet", "changes hidden")),
+    };
+    if same > 0 {
+        text.push_str(&match (all, same) {
+            (1, _) => t(", weil sie sich wiederholt", " because it repeats another").to_owned(),
+            _ if same == all => t(", weil sie sich wiederholen", " because they repeat others").to_owned(),
+            (_, 1) => t(", davon wiederholt sich 1", ", 1 repeats another").to_owned(),
+            _ => format!(", {}{same}{}", t("davon wiederholen sich ", ""), t("", " repeat others")),
+        });
+    }
+    text
+}
+
+fn hidden_label(state: &Files, review: Review, file: usize, first: usize, last: usize) -> String {
+    let count = last - first + 1;
+    if state.sights[file][first] == Sight::Done {
+        return hidden_summary(0, count);
+    }
+    let what = match count {
+        1 => t("Gleiche Änderung wie", "Same change as").to_owned(),
+        _ => format!("{count} {}", t("gleiche Änderungen wie", "changes, the same as")),
+    };
+    let mut spots = (first..=last).flat_map(|hunk| repeats(state, review, (file, hunk)));
+    let Some(&(f, h)) = spots.next() else { return what };
+    let others: Vec<_> = spots.filter(|spot| **spot != (f, h)).collect();
+    if !others.is_empty() {
+        return match others.iter().all(|spot| spot.0 == f) && f != file {
+            true => format!("{what} in {}", state.files[f].path),
+            false => format!("{what} {}", t("weiter oben", "further up")),
+        };
+    }
+    let hunk = &state.files[f].hunks[h];
+    // The change itself, not the lines around it.
+    let line = hunk.lines.iter().find(|line| line.change != Change::Same);
+    let number = line.map_or(hunk.new_start, |line| line.new.max(line.old));
+    if f == file {
+        return format!("{what} {} {number}", t("in Zeile", "on line"));
+    }
+    format!("{what} in {}, {} {number}", state.files[f].path, t("Zeile", "line"))
+}
+
+fn quiet_link(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
+    meta(label).id(id).flex_none().cursor_pointer().hover(|style| style.text_color(c(p().text)))
+}
+
+fn diff_rows(state: &Files, show_hidden: bool, writing: Option<&LineRef>) -> Vec<DiffRow> {
     let mut rows = Vec::new();
+    if state.sights.iter().flatten().any(|sight| sight.hidden()) {
+        rows.push(DiffRow::Summary);
+    }
     for (f, file) in state.files.iter().enumerate() {
         rows.push(DiffRow::File(f));
         if state.collapsed.contains(&f) {
@@ -2086,23 +2346,28 @@ fn diff_rows(state: &Files, writing: Option<&LineRef>) -> Vec<DiffRow> {
             })
             .collect();
         for (h, hunk) in file.hunks.iter().enumerate() {
+            let sight = state.sights[f][h];
+            if sight.hidden() && !show_hidden {
+                match rows.last_mut() {
+                    Some(DiffRow::Hidden(file, first, last))
+                        if *file == f && state.sights[f][*first] == sight =>
+                    {
+                        *last = h;
+                    }
+                    _ => rows.push(DiffRow::Hidden(f, h, h)),
+                }
+                continue;
+            }
             rows.push(DiffRow::Hunk(f, h));
             for (l, line) in hunk.lines.iter().enumerate() {
                 rows.push(DiffRow::Line(f, h, l));
-                let here = |target: &LineRef| {
-                    if target.new > 0 {
-                        target.new == line.new
-                    } else {
-                        line.new == 0 && target.old == line.old
-                    }
-                };
                 rows.extend(
                     threads
                         .iter()
-                        .filter(|thread| here(&state.threads[**thread].line))
+                        .filter(|thread| is_at(&state.threads[**thread].line, line))
                         .map(|thread| DiffRow::Thread(*thread)),
                 );
-                if writing.is_some_and(|target| target.path == file.path && here(target)) {
+                if writing.is_some_and(|target| target.path == file.path && is_at(target, line)) {
                     rows.push(DiffRow::Compose);
                 }
             }
@@ -2740,6 +3005,148 @@ mod tests {
             assert_eq!((view.rows.len(), view.highlight, view.jump), (42, Some(41), None));
             assert_eq!(view.list.item_count(), 42);
         });
+    }
+
+    #[gpui_kit::test]
+    fn hidden_changes_stay_hidden_until_somebody_speaks_up(cx: &mut gpui_kit::TestAppContext) {
+        use super::{DiffRow, Files, IssueView, Jump, Sight, is_bulky};
+        use crate::api::{Client, Kind, LineRef, ReviewComment, Subject, Tokens};
+        use gpui_kit::*;
+
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let base = server(Arc::new(Mutex::new(Some(vec![1]))));
+        let tokens = Tokens { access: "x".into(), refresh: String::new(), expires: None };
+        let client = Arc::new(Client::new(base.clone(), base, tokens));
+        let subject = Subject { repo: "o/hide".into(), number: 7, kind: Kind::Issue, ..Default::default() };
+        let hunk = |at: u32, old: &str, new: &str| format!("@@ -{at} +{at} @@\n-{old}\n+{new}\n");
+        let file = |name: &str, hunks: &[String]| {
+            format!("diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n{}", hunks.concat())
+        };
+        let (old, new) = ("let x = load();", "let x = load()?;");
+        let read = |text: String| {
+            let files = crate::diff::parse(&text);
+            Files {
+                similar: crate::similar::find(&files, is_bulky),
+                files,
+                collapsed: Default::default(),
+                threads: Vec::new(),
+                rows: Vec::new(),
+                sights: Vec::new(),
+            }
+        };
+        let first = |last: &str| {
+            let a = file("a", &[hunk(1, old, new), hunk(9, old, new), hunk(20, old, new)]);
+            a + &file("b", &[hunk(5, "one = 1", last)])
+        };
+        let open = |text: String, cx: &mut TestAppContext| {
+            let (client, subject) = (client.clone(), subject.clone());
+            let (view, window) = cx.add_window_view(move |window, cx| {
+                IssueView::new(client, subject, "me".into(), Jump::Default, window, cx)
+            });
+            window.run_until_parked();
+            view.update(window, |view, cx| {
+                view.files = Some(Ok(read(text)));
+                view.rebuild_diff(cx);
+            });
+            view
+        };
+        let state = |view: &Entity<IssueView>, cx: &mut TestAppContext| {
+            view.read_with(cx, |view, _| {
+                let state = view.files.as_ref().unwrap().as_ref().ok().unwrap();
+                assert_eq!(view.diff_list.item_count(), state.rows.len());
+                let rows = state.rows.iter().filter(|row| !matches!(row, DiffRow::Line(..)));
+                (state.sights.clone(), rows.copied().collect::<Vec<_>>())
+            })
+        };
+        use DiffRow::{File, Hidden, Hunk, Summary};
+        use Sight::{Done, Pinned, Same, Shown};
+
+        let view = open(first("one = 2"), cx);
+        let (sights, rows) = state(&view, cx);
+        assert_eq!(sights, [vec![Shown, Same, Same], vec![Shown]]);
+        assert_eq!(rows, [Summary, File(0), Hunk(0, 0), Hidden(0, 1, 2), File(1), Hunk(1, 0)]);
+
+        // Bring the repeated ones back, and hide the other file.
+        view.update(cx, |view, cx| view.hide(0, 1..=2, false, cx));
+        view.update(cx, |view, cx| view.hide(1, 0..=0, true, cx));
+        let (sights, rows) = state(&view, cx);
+        assert_eq!(sights, [vec![Shown; 3], vec![Done]]);
+        assert_eq!(rows, [Summary, File(0), Hunk(0, 0), Hunk(0, 1), Hunk(0, 2), File(1), Hidden(1, 0, 0)]);
+        view.update(cx, |view, cx| {
+            view.show_hidden = true;
+            view.rebuild_diff(cx);
+        });
+        assert_eq!(state(&view, cx).1.last(), Some(&Hunk(1, 0)));
+
+        // A new tab still knows, but not when something else was pushed there.
+        let view = open(first("one = 2"), cx);
+        assert_eq!(state(&view, cx).0, [vec![Shown; 3], vec![Done]]);
+        let view = open(first("one = 3"), cx);
+        assert_eq!(state(&view, cx).0, [vec![Shown; 3], vec![Shown]]);
+
+        // An open comment brings the change back, a resolved one does not.
+        let view = open(first("one = 2"), cx);
+        let mut speak = |resolver: Option<crate::api::User>| {
+            view.update(cx, |view, cx| {
+                let comment: ReviewComment = serde_json::from_value(serde_json::json!({
+                    "id": 9, "path": "b", "position": 5, "body": "Why?", "user": { "login": "ada" },
+                    "created_at": "2026-12-28T00:00:00Z",
+                }))
+                .unwrap();
+                view.details.as_mut().unwrap().review_comments = vec![ReviewComment { resolver, ..comment }];
+                view.rebuild_diff(cx);
+            });
+            state(&view, cx).0[1][0]
+        };
+        assert_eq!(speak(Some(Default::default())), Done);
+        assert_eq!(speak(None), Pinned);
+        assert_eq!(speak(Some(Default::default())), Done);
+        // So does a comment that is being written.
+        view.update(cx, |view, cx| {
+            view.line = Some(LineRef { path: "b".into(), new: 5, old: 0 });
+            view.rebuild_diff(cx);
+        });
+        assert_eq!(state(&view, cx).0[1][0], Pinned);
+
+        // Each setting on its own, and back again.
+        view.update(cx, |view, _| {
+            view.line = None;
+            view.details.as_mut().unwrap().review_comments[0].resolver = None;
+            view.hidden.retain(|_, hidden| *hidden);
+        });
+        let mut with = |change: fn(&mut crate::store::Review)| {
+            let mut review = Default::default();
+            change(&mut review);
+            cx.update(|cx| cx.set_global(review));
+            view.update(cx, |view, cx| view.review_changed(cx));
+            state(&view, cx).0
+        };
+        assert_eq!(with(|_| {}), [vec![Shown, Same, Same], vec![Pinned]]);
+        assert_eq!(with(|review| review.keep_comments = false), [vec![Shown, Same, Same], vec![Done]]);
+        assert_eq!(with(|review| review.hide_same = false), [vec![Shown; 3], vec![Pinned]]);
+        let by_hand = with(|review| {
+            review.keep_comments = false;
+            review.hide_by_hand = false;
+        });
+        assert_eq!(by_hand, [vec![Shown, Same, Same], vec![Shown]]);
+        assert_eq!(with(|_| {}), [vec![Shown, Same, Same], vec![Pinned]]);
+
+        // Folding only touches lock files, both ways.
+        let mut text = first("one = 2");
+        text += &file("x.lock", &[hunk(1, "a = 1", "a = 2")]);
+        let view = open(text, cx);
+        let mut folded = |fold_bulky| {
+            cx.update(|cx| cx.set_global(crate::store::Review { fold_bulky, ..Default::default() }));
+            view.update(cx, |view, cx| {
+                view.review_changed(cx);
+                let mut folded: Vec<_> =
+                    view.files.as_ref().unwrap().as_ref().ok().unwrap().collapsed.iter().copied().collect();
+                folded.sort();
+                folded
+            })
+        };
+        assert_eq!((folded(false), folded(true), folded(false)), (vec![], vec![2], vec![]));
     }
 
     #[gpui_kit::test]

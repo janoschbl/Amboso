@@ -11,6 +11,7 @@ mod i18n;
 mod instance;
 mod markdown;
 mod notify;
+mod similar;
 mod store;
 mod t3;
 mod theme;
@@ -104,6 +105,7 @@ fn main() {
                 ShowIssues,
                 ShowRepos,
                 ToggleTheme,
+                ToggleSettings,
                 SignOut,
                 Quit,
             ]

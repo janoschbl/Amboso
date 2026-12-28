@@ -1,6 +1,8 @@
 //! The last known state of every conversation that was opened or got ready to be, so that a tab
-//! shows it at once and only has to add what is new. They stay until somebody signs out.
+//! shows it at once and only has to add what is new, and which changes were hidden in it. They stay
+//! until somebody signs out.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -69,6 +71,22 @@ impl Place {
     /// Blocking, call it from the background executor.
     pub fn save(&self, details: &Details) {
         self.write(&self.path, details);
+    }
+
+    fn hidden_path(&self) -> PathBuf {
+        self.path.with_extension("hidden.json")
+    }
+
+    /// The changes that were hidden or brought back by hand, by their key.
+    pub fn load_hidden(&self) -> HashMap<String, bool> {
+        fs::read(self.hidden_path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_hidden(&self, hidden: &HashMap<String, bool>) {
+        self.write(&self.hidden_path(), hidden);
     }
 
     fn write(&self, path: &Path, what: &impl serde::Serialize) {

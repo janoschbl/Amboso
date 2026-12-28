@@ -17,6 +17,7 @@ use gpui_kit::*;
 use super::issue::{IssueEvent, IssueView, Jump};
 use super::login::{LoginView, SignedIn};
 use super::repo::RepoView;
+use super::settings::{Changed, Preferences};
 use super::viewer::Viewer;
 use super::{
     AskT3, CopyLink, CopyText, OpenLink, OpenSubject, OpenWeb, PickFolder, Prepare, PutAside, RunT3, aim,
@@ -50,6 +51,7 @@ actions!(
         ShowIssues,
         ShowRepos,
         ToggleTheme,
+        ToggleSettings,
         SignOut,
         Quit
     ]
@@ -105,6 +107,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-2", ShowPulls, None),
         KeyBinding::new("alt-3", ShowIssues, None),
         KeyBinding::new("alt-4", ShowRepos, None),
+        KeyBinding::new("secondary-,", ToggleSettings, None),
         KeyBinding::new("secondary-q", Quit, None),
     ]);
     cx.bind_keys((1..=9).map(|n| KeyBinding::new(&format!("secondary-{n}"), GoToTab(n - 1), None)));
@@ -217,6 +220,7 @@ pub struct Shell {
     tab_scroll: ScrollHandle,
     palette: Option<Palette>,
     viewer: Option<(Entity<Viewer>, Subscription)>,
+    preferences: Option<(Entity<Preferences>, [Subscription; 2])>,
     clicked: UnboundedSender<Errand>,
     /// Asked for before the sign-in was through.
     errand: Option<Errand>,
@@ -246,6 +250,7 @@ impl Shell {
     ) -> Self {
         let settings = Settings::load();
         theme::apply(!settings.light, cx);
+        cx.set_global(settings.review);
         cx.spawn_in(window, async move |this, cx| {
             // The first one is how this app was started. Its window is new and in front already.
             let mut first = true;
@@ -286,6 +291,7 @@ impl Shell {
             tab_scroll: ScrollHandle::new(),
             palette: None,
             viewer: None,
+            preferences: None,
             clicked,
             errand: None,
             notice: None,
@@ -375,6 +381,7 @@ impl Shell {
         self.lists_loading = false;
         self.live = None;
         self.viewer = None;
+        self.preferences = None;
         self.palette = None;
         self.notifications.clear();
         self.previews.clear();
@@ -1074,6 +1081,39 @@ impl Shell {
         cx.notify();
     }
 
+    fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((preferences, _)) = &self.preferences {
+            return preferences.clone().update(cx, |preferences, cx| preferences.close(window, cx));
+        }
+        if self.session.is_none() {
+            return;
+        }
+        if self.palette.is_some() {
+            self.toggle_palette(window, cx);
+        }
+        let review = self.settings.review;
+        let preferences = cx.new(|cx| Preferences::new(review, window, cx));
+        let events = [
+            cx.subscribe(&preferences, |this, _, Changed(review): &Changed, cx| {
+                this.settings.review = *review;
+                this.settings.save();
+                cx.set_global(*review);
+                this.ready.clear();
+                for tab in &this.tabs {
+                    if let Some(Page::Issue(view)) = &tab.page {
+                        view.update(cx, |view, cx| view.review_changed(cx));
+                    }
+                }
+            }),
+            cx.subscribe(&preferences, |this, _, _: &DismissEvent, cx| {
+                this.preferences = None;
+                cx.notify();
+            }),
+        ];
+        self.preferences = Some((preferences, events));
+        cx.notify();
+    }
+
     pub fn open_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         let embedded = url.strip_prefix(crate::markdown::IMAGE_LINK);
         let src = embedded.unwrap_or(url);
@@ -1292,6 +1332,8 @@ impl Shell {
                 }
             }
             self.save();
+        } else if any.is::<ToggleSettings>() {
+            self.toggle_settings(window, cx);
         } else if any.is::<SignOut>() {
             if let Some(server) = &self.settings.server {
                 store::delete_tokens(server);
@@ -1305,6 +1347,7 @@ impl Shell {
                 unread_only: self.settings.unread_only,
                 fold_waiting: self.settings.fold_waiting,
                 fold_news: self.settings.fold_news,
+                review: self.settings.review,
                 ..Settings::default()
             };
             self.settings.save();
@@ -1501,6 +1544,10 @@ impl Shell {
                             if light { t("Dunkel", "Dark") } else { t("Hell", "Light") },
                         )
                         .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleTheme), cx)),
+                    )
+                    .child(
+                        icon_button("settings", "gear", t("Einstellungen", "Settings"))
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSettings), cx)),
                     )
                     .child(
                         icon_button("sign-out", "sign-out", t("Abmelden", "Sign out"))
@@ -2426,7 +2473,10 @@ impl Render for Shell {
                     .child(self.side_edge(cx))
                     .child(self.main(cx)),
             )
-            .children((self.palette.is_some() || self.viewer.is_some()).then(aim::cover))
+            .children(
+                (self.palette.is_some() || self.preferences.is_some() || self.viewer.is_some())
+                    .then(aim::cover),
+            )
             .children(self.palette.as_ref().map(|palette| self.palette_view(palette, cx)))
             .children(self.notice.clone().map(|(text, error)| {
                 div().absolute().bottom(px(76.)).left_0().right_0().flex().justify_center().child(
@@ -2448,6 +2498,7 @@ impl Render for Shell {
                         })),
                 )
             }))
+            .children(self.preferences.as_ref().map(|(preferences, _)| preferences.clone()))
             .children(self.viewer.as_ref().map(|(viewer, _)| viewer.clone()))
             .child(aim::watch())
     }

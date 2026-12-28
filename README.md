@@ -92,6 +92,10 @@ Then start Amboso, enter your server and sign in through the browser.
 <summary><b>Pull requests and issues</b></summary>
 
 - Conversation, commits, checks and files with syntax colours
+- Changes that repeat an earlier one word for word, or the same rename, are hidden with a link to
+  show them. Anything else that needs no review can be hidden by hand. It stays hidden until that
+  code changes, and code with an open comment is always shown. The settings (gear at the top) have
+  a switch for each of these
 - Line comments, approve, request changes, merge, close and reopen
 - Reviewers with their verdict, assignees and participants next to the conversation
 - Lists of your own pull requests, the ones to review and the ones you took part in
@@ -142,6 +146,7 @@ the right click and share menus. T3 Code has to run on the same machine.
 | Ctrl R | Refresh |
 | Alt 1 to 4 | Inbox, pulls, issues, repositories |
 | Ctrl Enter | Send a comment |
+| Ctrl , | Settings |
 
 </details>
 

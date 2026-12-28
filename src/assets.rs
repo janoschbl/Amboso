@@ -27,6 +27,7 @@ icons![
     "file-diff",
     "file-moved",
     "file-removed",
+    "gear",
     "git-branch",
     "git-commit",
     "git-merge",

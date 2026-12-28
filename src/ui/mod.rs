@@ -2,6 +2,7 @@ pub mod aim;
 pub mod issue;
 pub mod login;
 pub mod repo;
+pub mod settings;
 pub mod shell;
 pub mod suggest;
 mod viewer;

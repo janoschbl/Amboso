@@ -32,6 +32,43 @@ pub struct Settings {
     pub fold_news: bool,
     /// Local clones for T3 Code that were picked by hand, by repository.
     pub folders: HashMap<String, PathBuf>,
+    pub review: Review,
+}
+
+/// What the files of a pull request leave out. Everything is on until it is switched off.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Review {
+    /// Changes that repeat an earlier one word for word.
+    pub hide_same: bool,
+    /// Changes that only repeat a rename.
+    pub hide_renames: bool,
+    pub hide_by_hand: bool,
+    /// Code with an open comment stays, whatever else is hidden.
+    pub keep_comments: bool,
+    /// Lock files and huge ones start folded.
+    pub fold_bulky: bool,
+}
+
+impl Default for Review {
+    fn default() -> Self {
+        Self {
+            hide_same: true,
+            hide_renames: true,
+            hide_by_hand: true,
+            keep_comments: true,
+            fold_bulky: true,
+        }
+    }
+}
+
+/// The views read it from here, the shell keeps it up to date.
+impl gpui_kit::Global for Review {}
+
+impl Review {
+    pub fn get(cx: &gpui_kit::App) -> Self {
+        cx.try_global::<Self>().copied().unwrap_or_default()
+    }
 }
 
 pub fn config_dir() -> PathBuf {
