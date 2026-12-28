@@ -400,7 +400,7 @@ impl IssueView {
                 }
             }
         }));
-        let place = Place::new(&client.base, &me, &subject.repo, subject.number);
+        let place = Place::new(&client, &me, &subject.repo, subject.number);
         Self {
             reactions: HashMap::new(),
             reacting: HashSet::new(),
@@ -2958,7 +2958,7 @@ mod tests {
         let (place, details) =
             view.read_with(cx, |view, _| (view.place.clone(), view.details.clone().unwrap()));
         assert!(place.load().is_some_and(|kept| kept == details));
-        crate::history::forget();
+        crate::history::forget(&client.key);
         place.save(&details);
         assert!(place.load().is_none());
     }

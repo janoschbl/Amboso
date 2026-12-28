@@ -14,6 +14,8 @@ use crate::api::{Subject, Tokens, User};
 #[serde(default)]
 pub struct Settings {
     pub server: Option<String>,
+    /// Under which name the login is stored. Nobody is signed in without one.
+    pub key: Option<String>,
     /// Who was signed in and how the server calls itself, so that the next start need not ask.
     pub me: Option<User>,
     pub issuer: Option<String>,
@@ -30,9 +32,53 @@ pub struct Settings {
     /// The groups of the inbox that are folded up.
     pub fold_waiting: bool,
     pub fold_news: bool,
-    /// Local clones for T3 Code that were picked by hand, by repository.
+    /// Local clones for T3 Code that were picked by hand, by the web address of the repository.
     pub folders: HashMap<String, PathBuf>,
     pub review: Review,
+    /// Everybody else who is signed in. The fields above are about the account that is open.
+    pub others: Vec<Account>,
+}
+
+/// One login on one server, and what belongs to it alone.
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Account {
+    pub server: String,
+    pub key: String,
+    pub me: User,
+    pub issuer: Option<String>,
+    pub tabs: Vec<Subject>,
+    pub active_tab: Option<usize>,
+    pub seen: Option<HashMap<i64, String>>,
+    pub hidden: HashMap<String, i64>,
+}
+
+impl Account {
+    /// The server without what every address has in common.
+    pub fn host(&self) -> &str {
+        self.server.split_once("://").map_or(&self.server, |(_, host)| host)
+    }
+
+    pub fn is(&self, server: &str, login: &str) -> bool {
+        self.server == server && self.me.login.eq_ignore_ascii_case(login)
+    }
+
+    /// Whether a link leads to this server.
+    pub fn owns(&self, link: &str) -> bool {
+        [Some(&self.server), self.issuer.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|base| link.strip_prefix(base.as_str()).is_some_and(|rest| rest.starts_with('/')))
+    }
+}
+
+/// The name for a new login. Two people on one server do not share it.
+pub fn account_key(server: &str, login: &str) -> String {
+    format!("{login}@{server}")
+}
+
+pub fn folder_key(server: &str, repo: &str) -> String {
+    format!("{server}/{repo}")
 }
 
 /// What the files of a pull request leave out. Everything is on until it is switched off.
@@ -99,8 +145,87 @@ impl Settings {
     pub fn load() -> Self {
         fs::read(config_dir().join("settings.json"))
             .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .and_then(|bytes| Self::read(&bytes))
             .unwrap_or_default()
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let mut settings: Self = serde_json::from_slice(bytes).ok()?;
+        // Older versions had a single account and stored its login under the address.
+        if settings.key.is_none() && settings.others.is_empty() {
+            settings.key = settings.server.clone();
+        }
+        // With a single server the name of the repository was enough.
+        if let Some(server) = settings.server.clone() {
+            settings.folders = settings
+                .folders
+                .into_iter()
+                .map(|(repo, folder)| match repo.contains("://") {
+                    true => (repo, folder),
+                    false => (folder_key(&server, &repo), folder),
+                })
+                .collect();
+        }
+        Some(settings)
+    }
+
+    /// The account that is open, unless nobody is signed in.
+    pub fn account(&self) -> Option<Account> {
+        Some(Account {
+            server: self.server.clone()?,
+            key: self.key.clone()?,
+            me: self.me.clone()?,
+            issuer: self.issuer.clone(),
+            tabs: self.tabs.clone(),
+            active_tab: self.active_tab,
+            seen: self.seen.clone(),
+            hidden: self.hidden.clone(),
+        })
+    }
+
+    /// Everybody who is signed in, always in the same order.
+    pub fn accounts(&self) -> Vec<Account> {
+        let mut all: Vec<Account> = self.account().into_iter().chain(self.others.iter().cloned()).collect();
+        all.sort_by(|a, b| (a.host(), &a.me.login).cmp(&(b.host(), &b.me.login)));
+        all
+    }
+
+    fn open(&mut self, account: Account) {
+        self.server = Some(account.server);
+        self.key = Some(account.key);
+        self.me = Some(account.me);
+        self.issuer = account.issuer;
+        self.tabs = account.tabs;
+        self.active_tab = account.active_tab;
+        self.seen = account.seen;
+        self.hidden = account.hidden;
+    }
+
+    /// Open the account with this key and put the open one aside. `false` if there is none.
+    pub fn switch(&mut self, key: &str) -> bool {
+        let Some(index) = self.others.iter().position(|account| account.key == key) else { return false };
+        let next = self.others.remove(index);
+        self.others.extend(self.account());
+        self.open(next);
+        true
+    }
+
+    /// Somebody signed in. Who was here before keeps what they had.
+    pub fn enter(&mut self, server: &str, key: &str, me: &User) {
+        if self.key.as_deref() == Some(key) {
+            self.key = Some(key.to_owned());
+        } else if !self.switch(key) {
+            self.others.extend(self.account());
+            self.open(Account { server: server.to_owned(), key: key.to_owned(), ..Account::default() });
+        }
+        self.me = Some(me.clone());
+    }
+
+    /// The open account signs out. Its server stays as a suggestion for the next time.
+    pub fn leave(&mut self) {
+        let server = self.server.take();
+        self.open(Account::default());
+        (self.server, self.key, self.me) = (server, None, None);
     }
 
     pub fn save(&self) {
@@ -119,8 +244,9 @@ fn use_keyring() -> bool {
     std::env::var_os("AMBOSO_CONFIG_DIR").is_none()
 }
 
-fn entry(server: &str) -> Option<keyring::Entry> {
-    use_keyring().then(|| keyring::Entry::new("amboso", server).ok())?
+/// `key` names the account, see `account_key`.
+fn entry(key: &str) -> Option<keyring::Entry> {
+    use_keyring().then(|| keyring::Entry::new("amboso", key).ok())?
 }
 
 fn token_file() -> PathBuf {
@@ -131,40 +257,123 @@ fn read_token_file() -> HashMap<String, Tokens> {
     fs::read(token_file()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
 }
 
-pub fn load_tokens(server: &str) -> Option<Tokens> {
+pub fn load_tokens(key: &str) -> Option<Tokens> {
     // The file only has a login when the keyring refused the latest one, so it is the newer of the two.
-    read_token_file().remove(server).or_else(|| {
-        entry(server)
+    read_token_file().remove(key).or_else(|| {
+        entry(key)
             .and_then(|entry| entry.get_password().ok())
             .and_then(|json| serde_json::from_str(&json).ok())
     })
 }
 
-pub fn save_tokens(server: &str, tokens: &Tokens) -> Result<()> {
-    if let Some(entry) = entry(server) {
+pub fn save_tokens(key: &str, tokens: &Tokens) -> Result<()> {
+    if let Some(entry) = entry(key) {
         if entry.set_password(&serde_json::to_string(tokens)?).is_ok() {
-            return forget_in_file(server);
+            return forget_in_file(key);
         }
         eprintln!("amboso: no system keyring, storing the login in a private file");
     }
     let mut all = read_token_file();
-    all.insert(server.to_owned(), tokens.clone());
+    all.insert(key.to_owned(), tokens.clone());
     write_private(&token_file(), &serde_json::to_vec(&all)?)
 }
 
-fn forget_in_file(server: &str) -> Result<()> {
+fn forget_in_file(key: &str) -> Result<()> {
     let mut all = read_token_file();
-    if all.remove(server).is_some() {
+    if all.remove(key).is_some() {
         write_private(&token_file(), &serde_json::to_vec(&all)?)?;
     }
     Ok(())
 }
 
-pub fn delete_tokens(server: &str) {
-    if let Some(entry) = entry(server) {
+pub fn delete_tokens(key: &str) {
+    if let Some(entry) = entry(key) {
         let _ = entry.delete_credential();
     }
-    if let Err(error) = forget_in_file(server) {
+    if let Err(error) = forget_in_file(key) {
         eprintln!("amboso: could not remove the stored login: {error:#}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(login: &str) -> User {
+        User { login: login.into(), ..User::default() }
+    }
+
+    fn tab(repo: &str) -> Subject {
+        Subject { repo: repo.into(), number: 1, ..Subject::default() }
+    }
+
+    #[test]
+    fn settings_of_an_older_version_keep_their_account() {
+        let old = br#"{"server":"https://a","me":{"login":"me","full_name":"","avatar_url":""},
+            "issuer":"https://a","seen":{"7":"x"},"folders":{"o/r":"/code/r"}}"#;
+        let settings = Settings::read(old).unwrap();
+        let account = settings.account().unwrap();
+        // The login is still where the older version put it.
+        assert_eq!((account.key.as_str(), account.me.login.as_str()), ("https://a", "me"));
+        assert_eq!(account.seen.unwrap()[&7], "x");
+        assert!(settings.folders.contains_key("https://a/o/r"));
+        // Reading what was written changes nothing any more.
+        let again = Settings::read(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!((again.folders.clone(), again.account()), (settings.folders.clone(), settings.account()));
+    }
+
+    #[test]
+    fn every_account_gets_back_what_it_had() {
+        let mut settings = Settings::read(br#"{"server":"https://a"}"#).unwrap();
+        settings.me = Some(user("me"));
+        settings.tabs = vec![tab("a/a")];
+        settings.active_tab = Some(0);
+        settings.seen = Some(HashMap::from([(7, "x".into())]));
+        settings.hidden = HashMap::from([("p".into(), 3)]);
+        let first = settings.account();
+
+        let key = account_key("https://b", "me");
+        settings.enter("https://b", &key, &user("me"));
+        assert!(settings.tabs.is_empty() && settings.seen.is_none() && settings.hidden.is_empty());
+        settings.tabs = vec![tab("b/b")];
+        let second = settings.account();
+        // Also through the file.
+        let mut settings = Settings::read(&serde_json::to_vec(&settings).unwrap()).unwrap();
+
+        let order = settings.accounts();
+        for _ in 0..2 {
+            assert!(settings.switch("https://a"));
+            assert_eq!((settings.account(), settings.accounts()), (first.clone(), order.clone()));
+            assert!(settings.switch(&key));
+            assert_eq!((settings.account(), settings.accounts()), (second.clone(), order.clone()));
+        }
+        assert!(!settings.switch("https://nobody") && !settings.switch(&key));
+        assert_eq!(settings.account(), second);
+
+        // Signing in again as somebody who is here already does not add them twice.
+        settings.enter("https://a", "https://a", &user("me"));
+        assert_eq!((settings.account(), settings.accounts().len()), (first.clone(), 2));
+        // A second person on the same server.
+        settings.enter("https://a", &account_key("https://a", "ada"), &user("ada"));
+        assert_eq!(settings.accounts().len(), 3);
+        settings.leave();
+        assert_eq!((settings.account(), settings.accounts().len()), (None, 2));
+        // The other account on that server must not be taken for the one that has just left.
+        assert_eq!((settings.server.as_deref(), settings.key.as_deref()), (Some("https://a"), None));
+        assert!(settings.switch("https://a"));
+        assert_eq!((settings.account(), settings.others.len()), (first, 1));
+    }
+
+    #[test]
+    fn a_link_belongs_to_one_server() {
+        let account = |server: &str, issuer: Option<&str>| Account {
+            server: server.into(),
+            issuer: issuer.map(Into::into),
+            ..Account::default()
+        };
+        assert!(account("https://a", None).owns("https://a/o/r/pulls/1"));
+        assert!(account("https://a", Some("https://c")).owns("https://c/o/r/pulls/1"));
+        assert!(!account("https://a", None).owns("https://a.evil.org/o/r"));
+        assert!(!account("https://a", None).owns("https://b/o/r"));
     }
 }

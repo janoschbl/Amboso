@@ -7,15 +7,15 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::issue::{IssueEvent, IssueView, Jump};
-use super::login::{LoginView, SignedIn};
+use super::login::{LoginEvent, LoginView, account_label};
 use super::repo::RepoView;
 use super::settings::{Changed, Preferences};
 use super::viewer::Viewer;
@@ -52,6 +52,7 @@ actions!(
         ShowRepos,
         ToggleTheme,
         ToggleSettings,
+        AddAccount,
         SignOut,
         Quit
     ]
@@ -60,6 +61,11 @@ actions!(
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = amboso, no_json)]
 pub struct GoToTab(pub usize);
+
+/// Open another account that is signed in, by its key.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = amboso, no_json)]
+pub struct SwitchAccount(pub String);
 
 const POLL: Duration = Duration::from_secs(30);
 /// How often the open tab looks for news, and how many looks until it reads everything again.
@@ -192,6 +198,11 @@ pub struct Shell {
     settings: Settings,
     login: Option<(Entity<LoginView>, Subscription)>,
     session: Option<Session>,
+    /// The accounts that were open since the start. Each has one client for good, so that two never
+    /// spend the same one-time refresh token.
+    clients: HashMap<String, Arc<Client>>,
+    /// Gets the stored login ready, again and again while there is no connection.
+    resuming: Option<Task<()>>,
     section: Section,
     notifications: Vec<Notification>,
     /// Newest comments by notification, so a poll does not fetch them again.
@@ -269,6 +280,8 @@ impl Shell {
             images,
             login: None,
             session: None,
+            clients: HashMap::new(),
+            resuming: None,
             section: Section::Inbox,
             notifications: Vec::new(),
             previews: HashMap::new(),
@@ -309,70 +322,121 @@ impl Shell {
             settings,
         };
         this.focus.focus(window, cx);
-        match this.settings.server.clone() {
-            Some(server) => this.resume(server, window, cx),
-            None => this.show_login(None, window, cx),
+        if let Some(account) = this.settings.account() {
+            crate::history::adopt(&account.key);
         }
+        this.resume(window, cx);
         this
     }
 
     /// Sign in with the stored login. Reading the keyring can wait for the user, so off the UI thread.
-    fn resume(&mut self, server: String, window: &mut Window, cx: &mut Context<Self>) {
-        let address = server.clone();
+    fn resume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(server), Some(key)) = (self.settings.server.clone(), self.settings.key.clone()) else {
+            return self.show_login(None, window, cx);
+        };
         let known = self.settings.me.clone().zip(self.settings.issuer.clone());
-        let job = cx.background_executor().spawn(async move {
-            let Some(tokens) = store::load_tokens(&address) else { anyhow::bail!(SignedOut) };
-            // Same person as the last time: start with what is kept. The first poll finds out
-            // whether the server still agrees.
-            if let Some((me, issuer)) = known {
-                return Ok((Arc::new(Client::new(address, issuer, tokens)), me));
+        if let Some((client, (me, _))) = self.clients.get(&key).cloned().zip(known.clone()) {
+            return self.start(client, me, window, cx);
+        }
+        // Dropped as soon as somebody else is asked for, so an answer never opens the wrong account.
+        self.resuming = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let (server, key, known) = (server.clone(), key.clone(), known.clone());
+                let job = cx.background_executor().spawn(async move {
+                    let Some(tokens) = store::load_tokens(&key) else { anyhow::bail!(SignedOut) };
+                    // Same person as the last time: start with what is kept. The first poll finds out
+                    // whether the server still agrees.
+                    if let Some((me, issuer)) = known {
+                        return Ok((Arc::new(Client::new(server, issuer, tokens).with_key(key)), me));
+                    }
+                    let issuer = crate::auth::discover(&server)
+                        .map_or_else(|_| server.clone(), |server| server.issuer);
+                    let client = Client::new(server, issuer, tokens).with_key(key);
+                    let me = client.me()?;
+                    Ok((Arc::new(client), me))
+                });
+                let result = job.await;
+                let again = this.update_in(cx, |this, window, cx| match result {
+                    Ok((client, me)) => {
+                        this.start(client, me, window, cx);
+                        false
+                    }
+                    Err(error) if error.is::<SignedOut>() => {
+                        this.show_login(Some(error.to_string().into()), window, cx);
+                        false
+                    }
+                    Err(error) => {
+                        // The login may still be good. Keep trying instead of asking for it again.
+                        this.offline = Some(format!("{error:#}").into());
+                        cx.notify();
+                        true
+                    }
+                });
+                if !again.unwrap_or(false) {
+                    return;
+                }
+                cx.background_executor().timer(Duration::from_secs(10)).await;
             }
-            let issuer =
-                crate::auth::discover(&address).map_or_else(|_| address.clone(), |server| server.issuer);
-            let client = Client::new(address, issuer, tokens);
-            let me = client.me()?;
-            Ok((Arc::new(client), me))
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = job.await;
-            let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok((client, me)) => this.start(client, me, window, cx),
-                Err(error) if error.is::<SignedOut>() => {
-                    this.show_login(Some(error.to_string().into()), window, cx);
-                }
-                Err(error) => {
-                    // The login may still be good. Keep trying instead of asking for it again.
-                    this.offline = Some(format!("{error:#}").into());
-                    cx.notify();
-                    cx.spawn_in(window, async move |this, cx| {
-                        cx.background_executor().timer(Duration::from_secs(10)).await;
-                        let _ = this.update_in(cx, |this, window, cx| {
-                            if this.session.is_none() && this.login.is_none() {
-                                this.resume(server, window, cx);
-                            }
-                        });
-                    })
-                    .detach();
-                }
-            });
-        })
-        .detach();
+        }));
     }
 
+    /// `error` says why the open account has to sign in again. Without one it is still good, and is
+    /// offered next to the others.
     fn show_login(&mut self, error: Option<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
         self.end_session();
-        let server = self.settings.server.clone();
-        let view = cx.new(|cx| LoginView::new(server, error, window, cx));
-        let events = cx.subscribe_in(&view, window, |this, _, SignedIn(client, me), window, cx| {
-            raise(window, cx);
-            this.start(client.clone(), me.clone(), window, cx);
+        let key = self.settings.key.clone();
+        let ended = error.is_some();
+        if let Some(key) = key.as_ref().filter(|_| ended) {
+            self.clients.remove(key);
+        }
+        let accounts: Vec<_> = self
+            .settings
+            .accounts()
+            .into_iter()
+            .map(|account| {
+                let offered = !ended || key.as_ref() != Some(&account.key);
+                (account, offered)
+            })
+            .collect();
+        // Whoever adds an account does not want the server they are on already.
+        let adding = !ended && self.settings.me.is_some();
+        let server = self.settings.server.clone().filter(|_| !adding);
+        let view = cx.new(|cx| LoginView::new(server, error, accounts, window, cx));
+        let events = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+            LoginEvent::SignedIn(client, me) => {
+                raise(window, cx);
+                this.start(client.clone(), me.clone(), window, cx);
+            }
+            LoginEvent::Pick(key) => this.switch(key, window, cx),
+            LoginEvent::Remove => this.sign_out(window, cx),
         });
         self.login = Some((view, events));
         cx.notify();
     }
 
+    /// Open another account that is signed in, or go back to the open one from the login page.
+    fn switch(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.settings.key.as_deref() == Some(key);
+        if open && self.session.is_some() || !open && !self.settings.switch(key) {
+            return;
+        }
+        self.end_session();
+        self.login = None;
+        self.settings.save();
+        self.resume(window, cx);
+        cx.notify();
+    }
+
+    /// Whether an answer still is about the open account.
+    fn is_open(&self, client: &Arc<Client>) -> bool {
+        self.session.as_ref().is_some_and(|session| Arc::ptr_eq(&session.client, client))
+    }
+
     fn end_session(&mut self) {
         self.session = None;
+        self.resuming = None;
+        self.ready.clear();
+        self.spin = None;
         *self.images.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.poll = None;
         self.lists = None;
@@ -391,26 +455,20 @@ impl Shell {
         (self.read, self.pulls, self.issues, self.repos) = (None, None, None, None);
         self.tabs.clear();
         self.closed.clear();
-        self.ready.clear();
         self.ahead = None;
         self.looked_at.clear();
         self.active = None;
     }
 
     fn start(&mut self, client: Arc<Client>, me: User, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.server.as_ref() != Some(&client.base) {
-            self.settings.server = Some(client.base.clone());
-            self.settings.tabs.clear();
-            self.settings.active_tab = None;
-            self.settings.seen = None;
-            self.settings.hidden.clear();
-        }
+        self.settings.enter(&client.base, &client.key, &me);
         self.settings.issuer = Some(client.issuer.clone());
-        self.settings.me = Some(me.clone());
+        self.clients.insert(client.key.clone(), client.clone());
         self.check_account(client.clone(), cx);
         *self.images.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(client.clone());
         self.session = Some(Session { client, me });
         self.login = None;
+        self.resuming = None;
         self.offline = None;
         self.tabs = self
             .settings
@@ -424,7 +482,11 @@ impl Shell {
         }
         self.focus.focus(window, cx);
         self.save();
-        if let Some(errand) = self.errand.take() {
+        // One for somebody else was given up when this account was chosen instead.
+        let errand = self.errand.take().filter(|errand| {
+            errand.account.is_empty() || Some(&errand.account) == self.settings.key.as_ref()
+        });
+        if let Some(errand) = errand {
             self.run_errand(errand, window, cx);
         }
         self.load_lists(cx);
@@ -533,7 +595,7 @@ impl Shell {
         self.ahead = Some(cx.spawn(async move |this, cx| {
             for (subject, time) in wanted {
                 let client = client.clone();
-                let place = Place::new(&client.base, &me, &subject.repo, subject.number);
+                let place = Place::new(&client, &me, &subject.repo, subject.number);
                 let job = cx.background_executor().spawn(async move {
                     let kept = place.load();
                     if kept.is_some_and(|kept| time.is_none_or(|time| kept.issue.updated_at >= time)) {
@@ -589,8 +651,11 @@ impl Shell {
     }
 
     fn save(&mut self) {
-        self.settings.tabs = self.tabs.iter().map(|tab| tab.subject.clone()).collect();
-        self.settings.active_tab = self.active;
+        // Without a session there are no tabs on the screen, but the account still has some.
+        if self.session.is_some() {
+            self.settings.tabs = self.tabs.iter().map(|tab| tab.subject.clone()).collect();
+            self.settings.active_tab = self.active;
+        }
         self.settings.save();
     }
 
@@ -616,9 +681,14 @@ impl Shell {
 
     fn poll_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(job) = self.fetch_notifications(cx) else { return };
+        let Some(client) = self.session.as_ref().map(|session| session.client.clone()) else { return };
         cx.spawn_in(window, async move |this, cx| {
             let (result, recent) = job.await;
-            let _ = this.update_in(cx, |this, window, cx| this.polled(result, recent, window, cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.is_open(&client) {
+                    this.polled(result, recent, window, cx);
+                }
+            });
         })
         .detach();
     }
@@ -708,22 +778,21 @@ impl Shell {
         if wanted.is_empty() {
             return;
         }
+        let asked = client.clone();
         let job = cx.background_executor().spawn(async move {
             wanted
                 .iter()
-                .filter_map(|item| Some(((item.id, item.stamp()), client.preview(item, &me)?)))
-                .collect::<Vec<_>>()
+                .filter_map(|item| Some(((item.id, item.stamp()), asked.preview(item, &me)?)))
+                .collect::<HashMap<_, _>>()
         });
         let clicked = self.clicked.clone();
-        let base = session.client.base.clone();
         cx.spawn_in(window, async move |this, cx| {
             let previews = job.await;
             let _ = this.update_in(cx, |this, _, cx| {
-                this.previews.extend(previews);
-                this.fill_previews();
+                // Told in any case, somebody who has switched to another account meanwhile would miss it.
                 for item in announce.iter().take(5) {
                     notify::show(
-                        announcement(&base, item, this.previews.get(&(item.id, item.stamp()))),
+                        announcement(&client, item, previews.get(&(item.id, item.stamp()))),
                         clicked.clone(),
                     );
                 }
@@ -733,10 +802,18 @@ impl Shell {
                         announce.len() - 5,
                         t("weitere neue Benachrichtigungen", "more new notifications")
                     );
-                    let click = Errand { link: instance::INBOX.into(), notification: 0 };
+                    let click = Errand {
+                        link: instance::INBOX.into(),
+                        account: client.key.clone(),
+                        ..Errand::default()
+                    };
                     notify::show(Announcement { click, title, body: String::new() }, clicked.clone());
                 }
-                cx.notify();
+                if this.is_open(&client) {
+                    this.previews.extend(previews);
+                    this.fill_previews();
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -850,8 +927,32 @@ impl Shell {
         if errand.link.is_empty() {
             return;
         }
+        let accounts = self.settings.accounts();
+        // A link from outside does not say whose it is. The open account comes first.
+        let open = self.settings.account();
+        let account = if errand.account.is_empty() && !open.is_some_and(|open| open.owns(&errand.link)) {
+            accounts.iter().find(|account| account.owns(&errand.link)).map(|account| account.key.clone())
+        } else {
+            Some(errand.account.clone()).filter(|key| !key.is_empty())
+        };
+        if let Some(key) = account
+            && self.settings.key.as_ref() != Some(&key)
+        {
+            if accounts.iter().any(|account| account.key == key) {
+                self.errand = Some(Errand { account: key.clone(), ..errand });
+                self.switch(&key, window, cx);
+            } else if errand.link != instance::INBOX {
+                // Signed out since. The number of the notification means nothing to anybody else.
+                self.open_link(&errand.link, window, cx);
+            }
+            return;
+        }
         if self.session.is_none() {
             self.errand = Some(errand);
+            // Only the page for adding an account is in the way.
+            if let Some(key) = self.settings.key.clone().filter(|key| self.clients.contains_key(key)) {
+                self.switch(&key, window, cx);
+            }
             return;
         }
         if errand.link == instance::INBOX {
@@ -910,10 +1011,15 @@ impl Shell {
             item.unread = false;
         }
         self.notifications.retain(|item| item.id != id);
-        let job = cx.background_executor().spawn(async move { client.mark_read(id) });
+        let asked = client.clone();
+        let job = cx.background_executor().spawn(async move { asked.mark_read(id) });
         cx.spawn_in(window, async move |this, cx| {
             if let Err(error) = job.await {
-                let _ = this.update_in(cx, |this, window, cx| this.failed(&error, window, cx));
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.is_open(&client) {
+                        this.failed(&error, window, cx);
+                    }
+                });
             }
         })
         .detach();
@@ -925,10 +1031,12 @@ impl Shell {
         // Only what is on screen: something newer must not disappear unseen.
         let Some(until) = self.notifications.iter().map(|item| item.updated_at).max() else { return };
         let client = session.client.clone();
-        let job = cx.background_executor().spawn(async move { client.mark_all_read(until) });
+        let asked = client.clone();
+        let job = cx.background_executor().spawn(async move { asked.mark_all_read(until) });
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
+                _ if !this.is_open(&client) => {}
                 Ok(()) => {
                     this.poll_now(window, cx);
                     this.load_lists(cx);
@@ -1168,8 +1276,14 @@ impl Shell {
         if subject.title.is_empty() {
             subject.title = subject.path();
         }
-        let server = session.client.base.clone();
-        let chosen = self.settings.folders.get(&subject.repo).filter(|folder| folder.is_dir()).cloned();
+        let client = session.client.clone();
+        let server = client.base.clone();
+        let chosen = self
+            .settings
+            .folders
+            .get(&store::folder_key(&server, &subject.repo))
+            .filter(|folder| folder.is_dir())
+            .cloned();
         self.handing_over.push(spot.clone());
         self.say(t("T3 Code wird geöffnet…", "Opening T3 Code…"), false, cx);
         let job = cx.background_executor().spawn({
@@ -1202,7 +1316,8 @@ impl Shell {
                         };
                         this.say(text, false, cx);
                     }
-                    Ok(None) => this.pick_folder(spot, true, window, cx),
+                    Ok(None) if this.is_open(&client) => this.pick_folder(spot, true, window, cx),
+                    Ok(None) => {}
                     Err(error) => this.say(format!("{error:#}"), true, cx),
                 }
             });
@@ -1212,6 +1327,7 @@ impl Shell {
 
     /// `then_run` goes on with "Do in T3 Code" once a folder is chosen.
     fn pick_folder(&mut self, spot: Spot, then_run: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.session.as_ref().map(|session| session.client.clone()) else { return };
         let question = format!("{} {}", t("Lokaler Klon von", "Local clone of"), spot.subject.repo);
         self.say(question.clone(), false, cx);
         let picked = cx.prompt_for_paths(PathPromptOptions {
@@ -1226,9 +1342,9 @@ impl Shell {
                 Ok(Ok(Some(folders))) => {
                     let Some(folder) = folders.into_iter().next() else { return };
                     this.say(format!("{}: {}", spot.subject.repo, folder.display()), false, cx);
-                    this.settings.folders.insert(spot.subject.repo.clone(), folder);
+                    this.settings.folders.insert(store::folder_key(&client.base, &spot.subject.repo), folder);
                     this.save();
-                    if then_run {
+                    if then_run && this.is_open(&client) {
                         this.hand_over(spot, true, window, cx);
                     }
                 }
@@ -1335,28 +1451,43 @@ impl Shell {
         } else if any.is::<ToggleSettings>() {
             self.toggle_settings(window, cx);
         } else if any.is::<SignOut>() {
-            if let Some(server) = &self.settings.server {
-                store::delete_tokens(server);
-            }
-            crate::history::forget();
-            self.settings = Settings {
-                server: self.settings.server.clone(),
-                light: self.settings.light,
-                side_width: self.settings.side_width,
-                folders: self.settings.folders.clone(),
-                unread_only: self.settings.unread_only,
-                fold_waiting: self.settings.fold_waiting,
-                fold_news: self.settings.fold_news,
-                review: self.settings.review,
-                ..Settings::default()
-            };
-            self.settings.save();
+            self.sign_out(window, cx);
+        } else if any.is::<AddAccount>() {
             self.show_login(None, window, cx);
+        } else if let Some(SwitchAccount(key)) = any.downcast_ref() {
+            self.switch(key, window, cx);
         }
         if self.section != previous_section {
             self.refresh_section(cx);
         }
         cx.notify();
+    }
+
+    /// Only the open account. The next one takes its place, if there is one.
+    fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_session();
+        if let Some(key) = self.settings.key.clone() {
+            store::delete_tokens(&key);
+            crate::history::forget(&key);
+            self.clients.remove(&key);
+        }
+        self.settings.leave();
+        self.settings.save();
+        match self.settings.accounts().first() {
+            Some(next) => {
+                let (key, name) = (next.key.clone(), format!("{} · {}", next.me.login, next.host()));
+                self.switch(&key, window, cx);
+                self.say(
+                    format!("{} {name}", t("Abgemeldet. Jetzt offen:", "Signed out. Now open:")),
+                    false,
+                    cx,
+                );
+            }
+            None => {
+                crate::history::forget_all();
+                self.show_login(None, window, cx);
+            }
+        }
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1553,8 +1684,30 @@ impl Shell {
                         icon_button("sign-out", "sign-out", t("Abmelden", "Sign out"))
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(SignOut), cx)),
                     )
-                    .child(avatar(&me, 26.)),
+                    .child(self.account_button(&me)),
             )
+    }
+
+    /// Your picture. A click on it lists the accounts.
+    fn account_button(&self, me: &User) -> impl IntoElement + use<> {
+        let (accounts, open) = (self.settings.accounts(), self.settings.key.clone());
+        Button::new("accounts")
+            .ghost()
+            .size(px(30.))
+            .rounded(px(15.))
+            .child(avatar(me, 26.))
+            .tooltip(t("Konto wechseln", "Switch account"))
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let menu = accounts.iter().fold(menu.min_w(px(240.)), |menu, account| {
+                    let label = account.clone();
+                    menu.item(
+                        PopupMenuItem::element(move |_, _| account_label(&label).py(px(4.)))
+                            .checked(open.as_ref() == Some(&account.key))
+                            .action(Box::new(SwitchAccount(account.key.clone()))),
+                    )
+                });
+                menu.separator().menu(t("Konto hinzufügen…", "Add account…"), Box::new(AddAccount))
+            })
     }
 
     fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -2310,7 +2463,7 @@ fn merged(unread: &[Notification], recent: Vec<Notification>) -> Vec<Notificatio
     all
 }
 
-fn announcement(base: &str, item: &Notification, preview: Option<&Preview>) -> Announcement {
+fn announcement(client: &Client, item: &Notification, preview: Option<&Preview>) -> Announcement {
     let what = match item.subject.state.as_str() {
         _ if preview.is_some_and(|preview| preview.mention) => t("Erwähnt dich", "Mentions you"),
         "merged" => t("Gemergt", "Merged"),
@@ -2331,13 +2484,13 @@ fn announcement(base: &str, item: &Notification, preview: Option<&Preview>) -> A
         Some(subject) => {
             let event = preview.and_then(|preview| preview.event);
             let message = event.map(|id| Message { id, ..Message::default() });
-            format!("{base}/{}", Spot { subject, message }.path())
+            format!("{}/{}", client.base, Spot { subject, message }.path())
         }
         // Commits and notices about repositories are web pages.
-        None if item.subject.html_url.is_empty() => format!("{base}/{}", item.repository.full_name),
+        None if item.subject.html_url.is_empty() => format!("{}/{}", client.base, item.repository.full_name),
         None => item.subject.html_url.clone(),
     };
-    let click = Errand { link, notification: item.id };
+    let click = Errand { link, notification: item.id, account: client.key.clone() };
     Announcement { click, title: format!("{what}: {place}"), body }
 }
 
@@ -2527,7 +2680,7 @@ mod tests {
                 for event in [None, Some(77)] {
                     let user = User::default();
                     let preview = Preview { user, text: String::new(), event, mention: false };
-                    let click = announcement(base, &item(3, 1, true, kind), Some(&preview)).click;
+                    let click = announcement(&client, &item(3, 1, true, kind), Some(&preview)).click;
                     let (subject, comment) = client.parse_link(&click.link).unwrap();
                     assert_eq!((subject.repo.as_str(), subject.number, subject.kind), ("o/r", 3, expected));
                     assert_eq!((comment, click.notification), (event, 3));
