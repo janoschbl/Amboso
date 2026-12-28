@@ -106,6 +106,8 @@ fn main() {
                 ShowRepos,
                 ToggleTheme,
                 ToggleSettings,
+                SwitchAccount,
+                AddAccount,
                 SignOut,
                 Quit,
             ]

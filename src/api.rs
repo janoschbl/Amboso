@@ -33,7 +33,7 @@ fn null<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(d: D) -> Resul
     Ok(Option::deserialize(d)?.unwrap_or_default())
 }
 
-#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct User {
     pub login: String,
@@ -596,12 +596,18 @@ pub struct Reaction {
 pub struct Client {
     pub base: String,
     pub issuer: String,
+    /// The name this login is stored under.
+    pub key: String,
     tokens: Mutex<Tokens>,
 }
 
 impl Client {
     pub fn new(base: String, issuer: String, tokens: Tokens) -> Self {
-        Self { base, issuer, tokens: Mutex::new(tokens) }
+        Self { key: base.clone(), base, issuer, tokens: Mutex::new(tokens) }
+    }
+
+    pub fn with_key(self, key: String) -> Self {
+        Self { key, ..self }
     }
 
     fn lock(&self) -> MutexGuard<'_, Tokens> {
@@ -629,7 +635,7 @@ impl Client {
             ],
         )?;
         *tokens = fresh;
-        if let Err(error) = store::save_tokens(&self.base, &tokens) {
+        if let Err(error) = store::save_tokens(&self.key, &tokens) {
             eprintln!("amboso: could not store the renewed login: {error:#}");
         }
         Ok(tokens.access.clone())

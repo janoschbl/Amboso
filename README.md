@@ -156,9 +156,11 @@ the right click and share menus. T3 Code has to run on the same machine.
 - OAuth with PKCE and the client id that every Forgejo ships for `tea`, so the consent page says
   "tea" and nobody has to register an application
 - An access token works if a server has that application disabled
+- Several accounts, on one server or on many: a click on your picture at the top right switches
+  between them or adds one. Each keeps its own tabs and inbox
 - The login is kept in the system keyring, or in a file only you can read if there is no keyring
 - Conversations you opened and those in your lists are kept in `~/.local/share/amboso`, in files only
-  you can read. Signing out deletes them
+  you can read. Signing out deletes those of that account
 
 </details>
 
@@ -174,6 +176,7 @@ the right click and share menus. T3 Code has to run on the same machine.
 ## Limits
 
 - Notifications arrive only while the app is running. It asks the server every 30 seconds.
+- Only the open account is asked. What happened on the others is announced when you switch to them.
 - It does not edit or delete comments, react with emoji, or create issues and pull requests. "Open in
   browser" in the share menu leads to the page that does.
 

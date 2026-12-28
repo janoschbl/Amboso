@@ -16,16 +16,19 @@ pub struct Errand {
     pub link: String,
     /// Notification that counts as read once the page is open, or 0.
     pub notification: i64,
+    /// The account it is for. Empty for whoever is open.
+    pub account: String,
 }
 
 impl Errand {
-    /// `amboso --open <link> [--notification <id>]`.
+    /// `amboso --open <link> [--notification <id>] [--account <key>]`.
     pub fn from_args(args: impl IntoIterator<Item = String>) -> Self {
         let mut errand = Self::default();
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--open" => errand.link = args.next().unwrap_or_default(),
+                "--account" => errand.account = args.next().unwrap_or_default(),
                 "--notification" => {
                     errand.notification = args.next().and_then(|id| id.parse().ok()).unwrap_or_default();
                 }
@@ -55,16 +58,20 @@ impl Errand {
         if self.notification != 0 {
             command.extend(["--notification".to_owned(), self.notification.to_string()]);
         }
+        if !self.account.is_empty() {
+            command.extend(["--account".to_owned(), self.account.clone()]);
+        }
         Some(command)
     }
 
     fn line(&self) -> String {
-        format!("{} {}\n", self.notification, self.link)
+        format!("{} {}\t{}\n", self.notification, self.link, self.account)
     }
 
     fn parse(line: &str) -> Option<Self> {
         let (id, link) = line.strip_suffix('\n')?.split_once(' ')?;
-        Some(Self { link: link.to_owned(), notification: id.parse().ok()? })
+        let (link, account) = link.split_once('\t').unwrap_or((link, ""));
+        Some(Self { link: link.to_owned(), notification: id.parse().ok()?, account: account.to_owned() })
     }
 }
 
@@ -127,14 +134,18 @@ mod tests {
         let link = "https://x.org/git/o/r/pulls/3#issuecomment-9".to_owned();
         for errand in [
             Errand::default(),
-            Errand { link: link.clone(), notification: 0 },
-            Errand { link, notification: 42 },
-            Errand { link: String::new(), notification: 7 },
+            Errand { link: link.clone(), ..Errand::default() },
+            Errand { link: link.clone(), notification: 42, ..Errand::default() },
+            Errand { link, notification: 42, account: "me@https://x.org/git".into() },
+            Errand { notification: 7, ..Errand::default() },
         ] {
             assert_eq!(Errand::parse(&errand.line()), Some(errand.clone()));
             // The same errand comes out of its own command line.
             assert_eq!(Errand::from_args(errand.command().unwrap()), errand);
         }
         assert_eq!(Errand::parse("half a li"), None);
+        // From a program that was started before an update.
+        let old = Errand { link: "https://x.org/o/r".into(), notification: 3, ..Errand::default() };
+        assert_eq!(Errand::parse("3 https://x.org/o/r\n"), Some(old));
     }
 }
