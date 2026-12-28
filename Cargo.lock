@@ -177,6 +177,7 @@ dependencies = [
  "keyring",
  "notify-rust",
  "open",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

@@ -313,6 +313,17 @@ impl IssueView {
         }));
     }
 
+    /// Forgejo attachment URLs contain a UUID, so use the original file name.
+    pub fn image_attachment(&self, url: &str) -> bool {
+        let Some(details) = &self.details else { return false };
+        details.issue.assets.iter().chain(details.events.iter().flat_map(|event| &event.assets)).any(
+            |asset| {
+                crate::markdown::image_name(&asset.name)
+                    && self.client.localize(&asset.browser_download_url) == self.client.localize(url)
+            },
+        )
+    }
+
     pub fn loading(&self) -> bool {
         self.load.is_some()
     }

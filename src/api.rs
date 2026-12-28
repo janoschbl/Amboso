@@ -214,7 +214,7 @@ pub struct Talk {
 }
 
 /// An open pull request in which the next word is yours.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Waiting {
     pub issue: Issue,
     /// `None` when a review is requested and nobody has said anything yet.
@@ -243,6 +243,8 @@ pub struct Pulls {
     /// Reviewed, commented or mentioned in, and in none of the lists above.
     pub involved: Vec<Issue>,
     pub waiting: Vec<Waiting>,
+    /// Keep only comment-only matches between repository scans.
+    pub commented: Vec<Issue>,
 }
 
 impl Notification {
@@ -296,6 +298,13 @@ pub struct RepoMeta {
     pub full_name: String,
 }
 
+#[derive(Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Attachment {
+    pub name: String,
+    pub browser_download_url: String,
+}
+
 #[derive(Clone, Deserialize, PartialEq)]
 pub struct Issue {
     pub number: u64,
@@ -303,6 +312,8 @@ pub struct Issue {
     pub title: String,
     #[serde(default, deserialize_with = "null")]
     pub body: String,
+    #[serde(default, deserialize_with = "null")]
+    pub assets: Vec<Attachment>,
     #[serde(default, deserialize_with = "null")]
     pub user: User,
     #[serde(default)]
@@ -374,6 +385,8 @@ pub struct Event {
     pub user: User,
     #[serde(default, deserialize_with = "null")]
     pub body: String,
+    #[serde(default, deserialize_with = "null")]
+    pub assets: Vec<Attachment>,
     pub created_at: DateTime<Utc>,
     #[serde(default, deserialize_with = "null")]
     pub review_id: i64,
@@ -739,25 +752,29 @@ impl Client {
         self.get(&format!("/repos/issues/search?type={kind}&state=open&{filter}=true&limit={PAGE}"))
     }
 
+    pub fn comment_candidates(&self, repos: &[Repo]) -> Vec<Issue> {
+        // Repositories you belong to, not everything that is public on the server.
+        let busy: Vec<&Repo> = repos.iter().filter(|repo| repo.open_pr_counter > 0).take(60).collect();
+        let others = side_by_side(&busy, |repo| {
+            let mut items = self.repo_items(&repo.full_name, Kind::Pull, true).unwrap_or_default();
+            for item in &mut items {
+                item.repository.full_name = repo.full_name.clone();
+            }
+            items
+        });
+        others.into_iter().flatten().filter(|issue| issue.comments > 0).collect()
+    }
+
     /// Every open pull request you have to do with, and those that wait for you. The server can
     /// filter by review and mention, but not by "has commented". That comes from the conversations.
-    pub fn pulls(&self, me: &str, repos: &[Repo], talks: &Talks) -> Result<Pulls> {
-        let (requested, created, assigned, mut involved, others) = std::thread::scope(|scope| {
+    pub fn pulls(&self, me: &str, others: &[Issue], talks: &Talks) -> Result<Pulls> {
+        let (requested, created, assigned, mut involved) = std::thread::scope(|scope| {
             let search = |filter: &'static str| scope.spawn(move || self.search(Kind::Pull, filter));
             let jobs = ["review_requested", "created", "assigned", "reviewed", "mentioned"].map(search);
-            // Repositories you belong to, not everything that is public on the server.
-            let busy: Vec<&Repo> = repos.iter().filter(|repo| repo.open_pr_counter > 0).take(60).collect();
-            let others = side_by_side(&busy, |repo| {
-                let mut items = self.repo_items(&repo.full_name, Kind::Pull, true).unwrap_or_default();
-                for item in &mut items {
-                    item.repository.full_name = repo.full_name.clone();
-                }
-                items
-            });
             let [requested, created, assigned, reviewed, mentioned] = jobs.map(join);
             let mut involved = reviewed?;
             involved.extend(mentioned?);
-            anyhow::Ok((requested?, created?, assigned?, involved, others))
+            anyhow::Ok((requested?, created?, assigned?, involved))
         })?;
         let has = |list: &[Issue], issue: &Issue| {
             list.iter().any(|other| other.subject("").same(&issue.subject("")))
@@ -769,13 +786,14 @@ impl Client {
             }
         }
         let sure = all.len();
-        for issue in others.into_iter().flatten().filter(|issue| issue.comments > 0) {
-            if !has(&all, &issue) {
-                all.push(issue);
+        for issue in others {
+            if !has(&all, issue) {
+                all.push(issue.clone());
             }
         }
         let read = side_by_side(&all, |issue| self.talk(issue, me, talks));
         let mut waiting = Vec::new();
+        let mut commented = Vec::new();
         for (index, (issue, talk)) in all.iter().zip(read).enumerate() {
             // One unreadable conversation must not empty the lists.
             let Ok(talk) = talk else { continue };
@@ -783,6 +801,7 @@ impl Client {
                 if !talk.took_part {
                     continue;
                 }
+                commented.push(issue.clone());
                 involved.push(issue.clone());
             }
             let review = has(&requested, issue);
@@ -798,7 +817,7 @@ impl Client {
             }
         }
         rest.sort_by_key(|issue| std::cmp::Reverse(issue.updated_at));
-        Ok(Pulls { requested, created, assigned, involved: rest, waiting })
+        Ok(Pulls { requested, created, assigned, involved: rest, waiting, commented })
     }
 
     fn talk(&self, issue: &Issue, me: &str, talks: &Talks) -> Result<Talk> {
@@ -1148,6 +1167,27 @@ mod tests {
             "created_at": format!("2026-12-27T20:{:02}:00Z", id),
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn attachment_links_use_the_original_image_name() {
+        let issue: super::Issue = serde_json::from_value(serde_json::json!({
+            "number": 2, "created_at": "2026-12-28T01:20:12Z", "updated_at": "2026-12-28T01:20:12Z",
+            "body": "[Vorher](/attachments/abc) · [Download](/attachments/def)",
+            "assets": [
+                {"name": "before390.PNG", "browser_download_url": "https://g/attachments/abc"},
+                {"name": "notes.pdf", "browser_download_url": "https://g/attachments/def"}
+            ]
+        }))
+        .unwrap();
+        let body = crate::markdown::prepare(&issue.body, "https://g", "o/r");
+        let images: Vec<_> = issue
+            .assets
+            .iter()
+            .filter(|a| body.contains(&a.browser_download_url) && crate::markdown::image_name(&a.name))
+            .map(|a| a.browser_download_url.as_str())
+            .collect();
+        assert_eq!(images, ["https://g/attachments/abc"]);
     }
 
     #[test]

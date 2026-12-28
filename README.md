@@ -95,6 +95,10 @@ Then start Amboso, enter your server and sign in through the browser.
 - Line comments, approve, request changes, merge, close and reopen
 - Reviewers with their verdict, assignees and participants next to the conversation
 - Lists of your own pull requests, the ones to review and the ones you took part in
+- The visible Pulls, Issues or Repos list checks for changes every three seconds. Conversations
+  found only through comments are discovered during the slower repository scan.
+- Click a screenshot to open it. Scroll to zoom, drag to pan, and double-click to switch between
+  fit and 2×. Click outside the image or press Esc to close it.
 - `@` in a comment completes people, `@pr123` or `#123` pull requests, `@issue123` issues, and words
   from a title work too
 

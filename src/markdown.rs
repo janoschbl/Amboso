@@ -21,7 +21,7 @@ pub fn prepare(source: &str, base: &str, repo: &str) -> String {
                 out.push_str(line);
             }
             None if line.starts_with("    ") || line.starts_with('\t') => out.push_str(line),
-            None => inline(line, base, repo, &mut out),
+            None => inline(line, base, repo, &mut out, false),
         }
     }
     out
@@ -52,7 +52,30 @@ pub fn mention_ranges(text: &str, login: &str) -> Vec<std::ops::Range<usize>> {
         .collect()
 }
 
-fn inline(line: &str, base: &str, repo: &str, out: &mut String) {
+// GPUI dispatches clicks for linked images. Keep the image itself intact, including
+// the dimensions Forgejo authors use for side-by-side screenshots.
+pub const IMAGE_LINK: &str = "amboso-image:";
+
+pub fn image_name(name: &str) -> bool {
+    let path = name.split(['?', '#']).next().unwrap_or_default();
+    path.rsplit_once('.').is_some_and(|(_, ext)| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "avif"
+        )
+    })
+}
+
+fn image_url(target: &str, base: &str) -> Option<String> {
+    let url = if target.starts_with('/') && !target.starts_with("//") {
+        format!("{base}{target}")
+    } else {
+        target.to_owned()
+    };
+    (url.starts_with("https://") || url.starts_with("http://")).then_some(url)
+}
+
+fn inline(line: &str, base: &str, repo: &str, out: &mut String, linked: bool) {
     let bytes = line.as_bytes();
     let mut at = 0;
     while at < line.len() {
@@ -78,7 +101,40 @@ fn inline(line: &str, base: &str, repo: &str, out: &mut String) {
             b'<' => {
                 // An autolink or an HTML tag.
                 if let Some(end) = rest.find('>') {
-                    out.push_str(&rest[..=end]);
+                    let tag = &rest[..=end];
+                    static SRC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                        regex::Regex::new(r#"(?i)\ssrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))"#).unwrap()
+                    });
+                    if tag.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("<img"))
+                        && let Some(attrs) = SRC.captures(tag)
+                        && let Some(src) = attrs.iter().skip(1).flatten().next()
+                        && let Some(url) = image_url(src.as_str(), base)
+                    {
+                        if !linked {
+                            out.push('[');
+                        }
+                        out.push_str(&tag[..src.start()]);
+                        out.push_str(&url);
+                        out.push_str(&tag[src.end()..]);
+                        if !linked {
+                            out.push_str(&format!("](<{IMAGE_LINK}{url}>)"));
+                        }
+                    } else {
+                        out.push_str(tag);
+                    }
+                    at += end + 1;
+                    continue;
+                }
+            }
+            b'!' if !linked && rest.starts_with("![") => {
+                if let Some((label, target, end)) = link(&rest[1..])
+                    && let Some(path) = target.split_whitespace().next()
+                    && let Some(url) = image_url(path.trim_matches(['<', '>']), base)
+                {
+                    out.push_str(&format!(
+                        "[![{label}]({})](<{IMAGE_LINK}{url}>)",
+                        target.replacen(path, &url, 1)
+                    ));
                     at += end + 1;
                     continue;
                 }
@@ -88,7 +144,7 @@ fn inline(line: &str, base: &str, repo: &str, out: &mut String) {
                     // A picture inside a link needs its own address fixed as well.
                     out.push('[');
                     if label.contains("](") {
-                        inline(label, base, repo, out)
+                        inline(label, base, repo, out, true)
                     } else {
                         out.push_str(label)
                     }
@@ -212,12 +268,29 @@ mod tests {
             ("a/b#3 ok", "[a/b#3](https://g/a/b/issues/3) ok"),
             ("(@ada, @m.fox.)", "([@ada](https://g/ada), [@m.fox](https://g/m.fox).)"),
             ("**@ada**", "**[@ada](https://g/ada)**"),
-            ("![x](/attachments/1)", "![x](https://g/attachments/1)"),
+            (
+                "![x](/attachments/1)",
+                "[![x](https://g/attachments/1)](<amboso-image:https://g/attachments/1>)",
+            ),
             ("[![x](/a)](/b)", "[![x](https://g/a)](https://g/b)"),
             ("[a](https://x/y(z)) #2", "[a](https://x/y(z)) [#2](https://g/o/r/issues/2)"),
         ] {
             assert_eq!(run(source), expected, "{source}");
         }
+    }
+
+    #[test]
+    fn html_screenshots_in_a_pull_request_table() {
+        let tag = r#"<img src="https://g/attachments/a" alt="Startseite vorher" width="300">"#;
+        assert_eq!(
+            run(&format!("| {tag} |")),
+            format!("| [{tag}](<amboso-image:https://g/attachments/a>) |")
+        );
+        assert_eq!(run(&format!("`{tag}`")), format!("`{tag}`"));
+        assert_eq!(
+            run("<img src='/attachments/a'>"),
+            "[<img src='https://g/attachments/a'>](<amboso-image:https://g/attachments/a>)"
+        );
     }
 
     #[test]

@@ -17,6 +17,7 @@ use gpui_kit::*;
 use super::issue::{IssueEvent, IssueView, Jump};
 use super::login::{LoginView, SignedIn};
 use super::repo::RepoView;
+use super::viewer::Viewer;
 use super::{
     AskT3, CopyLink, CopyText, OpenLink, OpenSubject, OpenWeb, PickFolder, PutAside, RunT3, avatar,
     button_box, empty, error_line, icon, icon_button, issue_row, list_row, mention_mark, meta, meta_box,
@@ -198,6 +199,7 @@ pub struct Shell {
     closed: Vec<Subject>,
     tab_scroll: ScrollHandle,
     palette: Option<Palette>,
+    viewer: Option<(Entity<Viewer>, Subscription)>,
     clicked: UnboundedSender<Errand>,
     /// Asked for before the sign-in was through.
     errand: Option<Errand>,
@@ -209,6 +211,8 @@ pub struct Shell {
     poll: Option<Task<()>>,
     lists: Option<Task<()>>,
     lists_loading: bool,
+    live_lists: Option<Task<()>>,
+    commented: Arc<Vec<Issue>>,
     live: Option<Task<()>>,
     /// Number of the running turn of the refresh arrows.
     spin: Option<usize>,
@@ -261,6 +265,7 @@ impl Shell {
             closed: Vec::new(),
             tab_scroll: ScrollHandle::new(),
             palette: None,
+            viewer: None,
             clicked,
             errand: None,
             notice: None,
@@ -269,6 +274,8 @@ impl Shell {
             poll: None,
             lists: None,
             lists_loading: false,
+            live_lists: None,
+            commented: Arc::default(),
             live: None,
             spin: None,
             turns: 0,
@@ -337,8 +344,11 @@ impl Shell {
         *self.images.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.poll = None;
         self.lists = None;
+        self.live_lists = None;
+        self.commented = Arc::default();
         self.lists_loading = false;
         self.live = None;
+        self.viewer = None;
         self.palette = None;
         self.notifications.clear();
         self.previews.clear();
@@ -407,6 +417,7 @@ impl Shell {
     }
 
     fn watch(&mut self, full: bool, cx: &mut Context<Self>) {
+        self.refresh_section(cx);
         if let Some(Page::Issue(view)) = self.active.and_then(|index| self.tabs[index].page.as_ref()) {
             view.update(cx, |view, cx| view.watch(full, cx));
         }
@@ -596,28 +607,86 @@ impl Shell {
         .detach();
     }
 
+    fn issue_groups(client: &Client) -> Option<Groups> {
+        std::thread::scope(|scope| {
+            let search = |filter: &'static str| scope.spawn(move || client.search(Kind::Issue, filter));
+            [
+                (t("Dir zugewiesen", "Assigned to you"), search("assigned")),
+                (t("Von dir", "By you"), search("created")),
+                (t("Du wurdest erwähnt", "You were mentioned"), search("mentioned")),
+            ]
+            .into_iter()
+            .map(|(title, job)| Some((title, job.join().ok()?.ok()?)))
+            .collect()
+        })
+    }
+
+    fn set_pulls(&mut self, pulls: crate::api::Pulls) -> bool {
+        self.commented = Arc::new(pulls.commented);
+        let groups = vec![
+            (t("Dein Review ist gefragt", "Your review is requested"), pulls.requested),
+            (t("Von dir", "By you"), pulls.created),
+            (t("Dir zugewiesen", "Assigned to you"), pulls.assigned),
+            (t("Du bist beteiligt", "You're involved"), pulls.involved),
+        ];
+        if self.pulls.as_ref() == Some(&groups) && self.waiting == pulls.waiting {
+            return false;
+        }
+        self.waiting = pulls.waiting;
+        self.pulls = Some(groups);
+        true
+    }
+
+    // Only search the visible section on the three-second clock. Reuse the last
+    // repository scan for conversations that Forgejo cannot search by participant.
+    fn refresh_section(&mut self, cx: &mut Context<Self>) {
+        if self.live_lists.is_some() || self.lists_loading || self.section == Section::Inbox {
+            return;
+        }
+        let Some(session) = &self.session else { return };
+        let section = self.section;
+        let (client, me, talks) = (session.client.clone(), session.me.login.clone(), self.talks.clone());
+        let commented = self.commented.clone();
+        let job = cx.background_executor().spawn(async move {
+            match section {
+                Section::Pulls => (client.pulls(&me, &commented, &talks).ok(), None, None),
+                Section::Issues => (None, Self::issue_groups(&client), None),
+                Section::Repos => (None, None, client.repos().ok()),
+                Section::Inbox => unreachable!(),
+            }
+        });
+        self.live_lists = Some(cx.spawn(async move |this, cx| {
+            let (pulls, issues, repos) = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.live_lists = None;
+                let changed = pulls.is_some_and(|pulls| this.set_pulls(pulls));
+                if changed
+                    || issues.is_some() && issues != this.issues
+                    || repos.is_some() && repos != this.repos
+                {
+                    if issues.is_some() {
+                        this.issues = issues;
+                    }
+                    if repos.is_some() {
+                        this.repos = repos;
+                    }
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     fn load_lists(&mut self, cx: &mut Context<Self>) {
         let Some(session) = &self.session else { return };
         let (client, me, talks) = (session.client.clone(), session.me.login.clone(), self.talks.clone());
+        self.live_lists = None;
         let job = cx.background_executor().spawn(async move {
             std::thread::scope(|scope| {
-                let search = |filter: &'static str| {
-                    let client = &client;
-                    scope.spawn(move || client.search(Kind::Issue, filter))
-                };
-                let issues = [
-                    (t("Dir zugewiesen", "Assigned to you"), search("assigned")),
-                    (t("Von dir", "By you"), search("created")),
-                    (t("Du wurdest erwähnt", "You were mentioned"), search("mentioned")),
-                ];
+                let issues = scope.spawn(|| Self::issue_groups(&client));
                 let repos = client.repos().ok();
-                let pulls = client.pulls(&me, repos.as_deref().unwrap_or_default(), &talks).ok();
-                // `None` keeps what is on screen when a request fails.
-                let issues = issues
-                    .into_iter()
-                    .map(|(title, job)| Some((title, job.join().ok()?.ok()?)))
-                    .collect::<Option<Groups>>();
-                (pulls, issues, repos)
+                let commented = repos.as_deref().map(|repos| client.comment_candidates(repos));
+                let pulls = commented.as_deref().and_then(|items| client.pulls(&me, items, &talks).ok());
+                (pulls, issues.join().ok().flatten(), repos)
             })
         });
         self.lists_loading = true;
@@ -625,18 +694,15 @@ impl Shell {
             let (pulls, issues, repos) = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.lists_loading = false;
-                // Without the repositories the list of open conversations would have holes.
-                if let Some(pulls) = pulls.filter(|_| repos.is_some()) {
-                    this.waiting = pulls.waiting;
-                    this.pulls = Some(vec![
-                        (t("Dein Review ist gefragt", "Your review is requested"), pulls.requested),
-                        (t("Von dir", "By you"), pulls.created),
-                        (t("Dir zugewiesen", "Assigned to you"), pulls.assigned),
-                        (t("Du bist beteiligt", "You're involved"), pulls.involved),
-                    ]);
+                if let Some(pulls) = pulls {
+                    this.set_pulls(pulls);
                 }
-                this.issues = issues.or(this.issues.take());
-                this.repos = repos.or(this.repos.take());
+                if issues.is_some() {
+                    this.issues = issues;
+                }
+                if repos.is_some() {
+                    this.repos = repos;
+                }
                 this.fill_previews();
                 cx.notify();
             });
@@ -851,7 +917,28 @@ impl Shell {
         }
     }
 
+    fn show_viewer(&mut self, viewer: Entity<Viewer>, cx: &mut Context<Self>) {
+        let events = cx.subscribe(&viewer, |this, _, _: &DismissEvent, cx| {
+            this.viewer = None;
+            cx.notify();
+        });
+        self.viewer = Some((viewer, events));
+        cx.notify();
+    }
+
     pub fn open_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let embedded = url.strip_prefix(crate::markdown::IMAGE_LINK);
+        let src = embedded.unwrap_or(url);
+        if (src.starts_with("https://") || src.starts_with("http://"))
+            && (embedded.is_some()
+                || crate::markdown::image_name(src)
+                || matches!(self.active.and_then(|i| self.tabs[i].page.as_ref()),
+                    Some(Page::Issue(view)) if view.read(cx).image_attachment(src)))
+        {
+            let viewer = cx.new(|cx| Viewer::new(src, window, cx));
+            self.show_viewer(viewer, cx);
+            return;
+        }
         let target = self.session.as_ref().and_then(|session| session.client.parse_link(url));
         match target {
             Some((mut subject, comment)) => {
@@ -990,6 +1077,7 @@ impl Shell {
         if self.session.is_none() {
             return;
         }
+        let previous_section = self.section;
         if let Some(OpenLink(url)) = any.downcast_ref() {
             self.open_link(url, window, cx);
         } else if let Some(OpenSubject(subject)) = any.downcast_ref() {
@@ -1069,6 +1157,9 @@ impl Shell {
             };
             self.settings.save();
             self.show_login(None, window, cx);
+        }
+        if self.section != previous_section {
+            self.refresh_section(cx);
         }
         cx.notify();
     }
@@ -1318,6 +1409,7 @@ impl Shell {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.section = section;
+                        this.refresh_section(cx);
                         cx.notify();
                     }))
             },
@@ -2193,6 +2285,7 @@ impl Render for Shell {
                         })),
                 )
             }))
+            .children(self.viewer.as_ref().map(|(viewer, _)| viewer.clone()))
     }
 }
 

@@ -3,6 +3,7 @@ pub mod login;
 pub mod repo;
 pub mod shell;
 pub mod suggest;
+mod viewer;
 
 use gpui_kit::component::Icon;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
