@@ -7,15 +7,22 @@ use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{error_line, icon, meta};
+use super::{avatar, error_line, icon, list_row, meta};
 use crate::api::{Client, Tokens, User};
 use crate::i18n::t;
+use crate::store::Account;
 use crate::theme::{c, p};
 use crate::{auth, store};
 
-pub struct SignedIn(pub Arc<Client>, pub User);
+pub enum LoginEvent {
+    SignedIn(Arc<Client>, User),
+    /// Go on with an account that is signed in already, by its key.
+    Pick(String),
+    /// Sign the one out whose login has ended, instead of signing in again.
+    Remove,
+}
 
-impl EventEmitter<SignedIn> for LoginView {}
+impl EventEmitter<LoginEvent> for LoginView {}
 
 pub struct LoginView {
     server: Entity<InputState>,
@@ -25,13 +32,25 @@ pub struct LoginView {
     cancel: Option<Arc<AtomicBool>>,
     in_browser: bool,
     error: Option<SharedString>,
+    /// Who is known already, and whether they are offered: not the one whose login has just ended.
+    accounts: Vec<(Account, bool)>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Something else took its place. Nobody waits for the browser any more.
+impl Drop for LoginView {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl LoginView {
     pub fn new(
         server: Option<String>,
         error: Option<SharedString>,
+        accounts: Vec<(Account, bool)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -53,7 +72,16 @@ impl LoginView {
                 })
             })
             .into();
-        Self { server, token, with_token: false, cancel: None, in_browser: false, error, _subscriptions }
+        Self {
+            server,
+            token,
+            with_token: false,
+            cancel: None,
+            in_browser: false,
+            error,
+            accounts,
+            _subscriptions,
+        }
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
@@ -68,11 +96,12 @@ impl LoginView {
         self.error = None;
         cx.notify();
         let mine = cancel.clone();
+        let known: Vec<Account> = self.accounts.iter().map(|(account, _)| account.clone()).collect();
         // A thread of its own: waiting for the browser would block a shared worker for minutes.
         let (sender, receiver) = futures::channel::oneshot::channel();
         let (found, server_found) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(connect(&address, token, found, &cancel));
+            let _ = sender.send(connect(&address, token, &known, found, &cancel));
         });
         cx.spawn(async move |this, cx| {
             if server_found.await.is_ok() {
@@ -88,7 +117,7 @@ impl LoginView {
                 }
                 this.cancel = None;
                 match result {
-                    Ok(Ok((client, user))) => cx.emit(SignedIn(client, user)),
+                    Ok(Ok((client, user))) => cx.emit(LoginEvent::SignedIn(client, user)),
                     Ok(Err(error)) => this.error = Some(describe(&error)),
                     Err(_) => {
                         this.error = Some(t("Die Anmeldung ist abgestürzt.", "Sign-in crashed.").into())
@@ -117,6 +146,7 @@ fn describe(error: &anyhow::Error) -> SharedString {
 fn connect(
     address: &str,
     token: Option<String>,
+    known: &[Account],
     found: futures::channel::oneshot::Sender<()>,
     cancel: &Arc<AtomicBool>,
 ) -> anyhow::Result<(Arc<Client>, User)> {
@@ -134,8 +164,45 @@ fn connect(
     };
     let client = Client::new(server.base.clone(), server.issuer, tokens.clone());
     let user = client.me()?;
-    store::save_tokens(&server.base, &tokens)?;
-    Ok((Arc::new(client), user))
+    if cancel.load(Ordering::Relaxed) {
+        anyhow::bail!(t("Anmeldung abgebrochen.", "Sign-in cancelled."));
+    }
+    // Somebody who is known already keeps their place.
+    let key = known
+        .iter()
+        .find(|account| account.is(&server.base, &user.login))
+        .map_or_else(|| store::account_key(&server.base, &user.login), |account| account.key.clone());
+    store::save_tokens(&key, &tokens)?;
+    Ok((Arc::new(client.with_key(key)), user))
+}
+
+impl LoginView {
+    /// The way back, or on to somebody else.
+    fn signed_in(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let offered = self.accounts.iter().filter(|(_, offered)| *offered);
+        let rows = offered.enumerate().map(|(index, (account, _))| {
+            let key = account.key.clone();
+            list_row(("account", index), false)
+                .items_center()
+                .child(account_label(account))
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(LoginEvent::Pick(key.clone()))))
+        });
+        v_flex()
+            .gap(px(6.))
+            .child(meta(t("Schon angemeldet", "Already signed in")))
+            .child(v_flex().id("accounts").max_h(px(180.)).overflow_y_scroll().children(rows))
+    }
+}
+
+/// Who and where. Without the picture: only the server it is from may be asked for it.
+pub fn account_label(account: &Account) -> Div {
+    let user = User { login: account.me.login.clone(), ..User::default() };
+    h_flex().min_w_0().gap(px(10.)).child(avatar(&user, 24.)).child(
+        v_flex()
+            .min_w_0()
+            .child(div().truncate().child(account.me.login.clone()))
+            .child(meta(account.host().to_owned()).truncate()),
+    )
 }
 
 impl Render for LoginView {
@@ -217,7 +284,17 @@ impl Render for LoginView {
                         )
                         .into_any_element()
                 })
-                .when_some(self.error.clone(), |this, error| this.child(error_line(error))),
+                .when_some(self.error.clone(), |this, error| this.child(error_line(error)))
+                .children(self.accounts.iter().find(|(_, offered)| !offered).map(|(account, _)| {
+                    meta(format!("{} {}", t("Konto entfernen:", "Remove account:"), account.me.login))
+                        .id("remove")
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(c(p().text)))
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(LoginEvent::Remove)))
+                }))
+                .when(self.accounts.iter().any(|(_, offered)| *offered), |this| {
+                    this.child(self.signed_in(cx))
+                }),
         )
     }
 }

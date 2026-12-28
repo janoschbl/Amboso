@@ -6,10 +6,12 @@ mod api;
 mod assets;
 mod auth;
 mod diff;
+mod history;
 mod i18n;
 mod instance;
 mod markdown;
 mod notify;
+mod similar;
 mod store;
 mod t3;
 mod theme;
@@ -81,6 +83,7 @@ fn main() {
             [
                 ui::OpenLink,
                 ui::OpenSubject,
+                ui::Prepare,
                 ui::AskT3,
                 ui::RunT3,
                 ui::PickFolder,
@@ -102,6 +105,9 @@ fn main() {
                 ShowIssues,
                 ShowRepos,
                 ToggleTheme,
+                ToggleSettings,
+                SwitchAccount,
+                AddAccount,
                 SignOut,
                 Quit,
             ]

@@ -92,6 +92,10 @@ Then start Amboso, enter your server and sign in through the browser.
 <summary><b>Pull requests and issues</b></summary>
 
 - Conversation, commits, checks and files with syntax colours
+- Changes that repeat an earlier one word for word, or the same rename, are hidden with a link to
+  show them. Anything else that needs no review can be hidden by hand. It stays hidden until that
+  code changes, and code with an open comment is always shown. The settings (gear at the top) have
+  a switch for each of these
 - Line comments, approve, request changes, merge, close and reopen
 - Reviewers with their verdict, assignees and participants next to the conversation
 - Lists of your own pull requests, the ones to review and the ones you took part in
@@ -108,7 +112,8 @@ Then start Amboso, enter your server and sign in through the browser.
 <summary><b>Tabs</b></summary>
 
 - Like in a browser: they shrink and survive a restart
-- A conversation opens at its newest entry
+- A conversation opens at its newest entry. One you had open before is there at once, and what is
+  new follows at the bottom
 - New comments, reviews, pushes and checks show up within a few seconds, and at the end of a
   conversation the view follows along
 - A repository tab turns into the pull request you open from it
@@ -141,6 +146,7 @@ the right click and share menus. T3 Code has to run on the same machine.
 | Ctrl R | Refresh |
 | Alt 1 to 4 | Inbox, pulls, issues, repositories |
 | Ctrl Enter | Send a comment |
+| Ctrl , | Settings |
 
 </details>
 
@@ -150,7 +156,11 @@ the right click and share menus. T3 Code has to run on the same machine.
 - OAuth with PKCE and the client id that every Forgejo ships for `tea`, so the consent page says
   "tea" and nobody has to register an application
 - An access token works if a server has that application disabled
+- Several accounts, on one server or on many: a click on your picture at the top right switches
+  between them or adds one. Each keeps its own tabs and inbox
 - The login is kept in the system keyring, or in a file only you can read if there is no keyring
+- Conversations you opened and those in your lists are kept in `~/.local/share/amboso`, in files only
+  you can read. Signing out deletes those of that account
 
 </details>
 
@@ -166,6 +176,7 @@ the right click and share menus. T3 Code has to run on the same machine.
 ## Limits
 
 - Notifications arrive only while the app is running. It asks the server every 30 seconds.
+- Only the open account is asked. What happened on the others is announced when you switch to them.
 - It does not edit or delete comments, react with emoji, or create issues and pull requests. "Open in
   browser" in the share menu leads to the page that does.
 

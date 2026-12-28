@@ -3,30 +3,32 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::issue::{IssueEvent, IssueView, Jump};
-use super::login::{LoginView, SignedIn};
+use super::login::{LoginEvent, LoginView, account_label};
 use super::repo::RepoView;
+use super::settings::{Changed, Preferences};
 use super::viewer::Viewer;
 use super::{
-    AskT3, CopyLink, CopyText, OpenLink, OpenSubject, OpenWeb, PickFolder, PutAside, RunT3, avatar,
-    button_box, empty, error_line, icon, icon_button, issue_row, list_row, mention_mark, meta, meta_box,
-    numbered, subject_icon, subject_menu,
+    AskT3, CopyLink, CopyText, OpenLink, OpenSubject, OpenWeb, PickFolder, Prepare, PutAside, RunT3, aim,
+    avatar, button_box, empty, error_line, icon, icon_button, issue_row, list_row, mention_mark, meta,
+    meta_box, numbered, subject_icon, subject_menu,
 };
 use crate::api::{
     Client, ImageHttp, Issue, Kind, Message, Notification, Preview, Repo, SignedOut, Spot, Subject, Talks,
     User, Waiting,
 };
+use crate::history::Place;
 use crate::i18n::{ago, t};
 use crate::instance::{self, Errand};
 use crate::store::{self, Settings};
@@ -49,6 +51,8 @@ actions!(
         ShowIssues,
         ShowRepos,
         ToggleTheme,
+        ToggleSettings,
+        AddAccount,
         SignOut,
         Quit
     ]
@@ -57,6 +61,11 @@ actions!(
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = amboso, no_json)]
 pub struct GoToTab(pub usize);
+
+/// Open another account that is signed in, by its key.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = amboso, no_json)]
+pub struct SwitchAccount(pub String);
 
 const POLL: Duration = Duration::from_secs(30);
 /// How often the open tab looks for news, and how many looks until it reads everything again.
@@ -104,6 +113,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-2", ShowPulls, None),
         KeyBinding::new("alt-3", ShowIssues, None),
         KeyBinding::new("alt-4", ShowRepos, None),
+        KeyBinding::new("secondary-,", ToggleSettings, None),
         KeyBinding::new("secondary-q", Quit, None),
     ]);
     cx.bind_keys((1..=9).map(|n| KeyBinding::new(&format!("secondary-{n}"), GoToTab(n - 1), None)));
@@ -123,6 +133,17 @@ enum Page {
     Issue(Entity<IssueView>),
     Repo(Entity<RepoView>),
 }
+
+/// Loaded because the mouse went there, and not opened yet.
+struct Ready {
+    subject: Subject,
+    page: Page,
+    since: Instant,
+}
+
+/// So many are kept ready, and for so long. After that they are on the disk anyway.
+const READY: usize = 6;
+const READY_FOR: Duration = Duration::from_secs(60);
 
 struct Tab {
     subject: Subject,
@@ -177,6 +198,11 @@ pub struct Shell {
     settings: Settings,
     login: Option<(Entity<LoginView>, Subscription)>,
     session: Option<Session>,
+    /// The accounts that were open since the start. Each has one client for good, so that two never
+    /// spend the same one-time refresh token.
+    clients: HashMap<String, Arc<Client>>,
+    /// Gets the stored login ready, again and again while there is no connection.
+    resuming: Option<Task<()>>,
     section: Section,
     notifications: Vec<Notification>,
     /// Newest comments by notification, so a poll does not fetch them again.
@@ -197,9 +223,15 @@ pub struct Shell {
     tabs: Vec<Tab>,
     active: Option<usize>,
     closed: Vec<Subject>,
+    ready: Vec<Ready>,
+    /// Reads the listed conversations before anybody asks for them.
+    ahead: Option<Task<()>>,
+    /// The ones that were looked at for that, as they were then.
+    looked_at: HashSet<String>,
     tab_scroll: ScrollHandle,
     palette: Option<Palette>,
     viewer: Option<(Entity<Viewer>, Subscription)>,
+    preferences: Option<(Entity<Preferences>, [Subscription; 2])>,
     clicked: UnboundedSender<Errand>,
     /// Asked for before the sign-in was through.
     errand: Option<Errand>,
@@ -229,6 +261,7 @@ impl Shell {
     ) -> Self {
         let settings = Settings::load();
         theme::apply(!settings.light, cx);
+        cx.set_global(settings.review);
         cx.spawn_in(window, async move |this, cx| {
             // The first one is how this app was started. Its window is new and in front already.
             let mut first = true;
@@ -247,6 +280,8 @@ impl Shell {
             images,
             login: None,
             session: None,
+            clients: HashMap::new(),
+            resuming: None,
             section: Section::Inbox,
             notifications: Vec::new(),
             previews: HashMap::new(),
@@ -263,9 +298,13 @@ impl Shell {
             tabs: Vec::new(),
             active: None,
             closed: Vec::new(),
+            ready: Vec::new(),
+            ahead: None,
+            looked_at: HashSet::new(),
             tab_scroll: ScrollHandle::new(),
             palette: None,
             viewer: None,
+            preferences: None,
             clicked,
             errand: None,
             notice: None,
@@ -283,64 +322,121 @@ impl Shell {
             settings,
         };
         this.focus.focus(window, cx);
-        match this.settings.server.clone() {
-            Some(server) => this.resume(server, window, cx),
-            None => this.show_login(None, window, cx),
+        if let Some(account) = this.settings.account() {
+            crate::history::adopt(&account.key);
         }
+        this.resume(window, cx);
         this
     }
 
     /// Sign in with the stored login. Reading the keyring can wait for the user, so off the UI thread.
-    fn resume(&mut self, server: String, window: &mut Window, cx: &mut Context<Self>) {
-        let address = server.clone();
-        let job = cx.background_executor().spawn(async move {
-            let Some(tokens) = store::load_tokens(&address) else { anyhow::bail!(SignedOut) };
-            let issuer =
-                crate::auth::discover(&address).map_or_else(|_| address.clone(), |server| server.issuer);
-            let client = Client::new(address, issuer, tokens);
-            let me = client.me()?;
-            Ok((Arc::new(client), me))
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = job.await;
-            let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok((client, me)) => this.start(client, me, window, cx),
-                Err(error) if error.is::<SignedOut>() => {
-                    this.show_login(Some(error.to_string().into()), window, cx);
+    fn resume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(server), Some(key)) = (self.settings.server.clone(), self.settings.key.clone()) else {
+            return self.show_login(None, window, cx);
+        };
+        let known = self.settings.me.clone().zip(self.settings.issuer.clone());
+        if let Some((client, (me, _))) = self.clients.get(&key).cloned().zip(known.clone()) {
+            return self.start(client, me, window, cx);
+        }
+        // Dropped as soon as somebody else is asked for, so an answer never opens the wrong account.
+        self.resuming = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let (server, key, known) = (server.clone(), key.clone(), known.clone());
+                let job = cx.background_executor().spawn(async move {
+                    let Some(tokens) = store::load_tokens(&key) else { anyhow::bail!(SignedOut) };
+                    // Same person as the last time: start with what is kept. The first poll finds out
+                    // whether the server still agrees.
+                    if let Some((me, issuer)) = known {
+                        return Ok((Arc::new(Client::new(server, issuer, tokens).with_key(key)), me));
+                    }
+                    let issuer = crate::auth::discover(&server)
+                        .map_or_else(|_| server.clone(), |server| server.issuer);
+                    let client = Client::new(server, issuer, tokens).with_key(key);
+                    let me = client.me()?;
+                    Ok((Arc::new(client), me))
+                });
+                let result = job.await;
+                let again = this.update_in(cx, |this, window, cx| match result {
+                    Ok((client, me)) => {
+                        this.start(client, me, window, cx);
+                        false
+                    }
+                    Err(error) if error.is::<SignedOut>() => {
+                        this.show_login(Some(error.to_string().into()), window, cx);
+                        false
+                    }
+                    Err(error) => {
+                        // The login may still be good. Keep trying instead of asking for it again.
+                        this.offline = Some(format!("{error:#}").into());
+                        cx.notify();
+                        true
+                    }
+                });
+                if !again.unwrap_or(false) {
+                    return;
                 }
-                Err(error) => {
-                    // The login may still be good. Keep trying instead of asking for it again.
-                    this.offline = Some(format!("{error:#}").into());
-                    cx.notify();
-                    cx.spawn_in(window, async move |this, cx| {
-                        cx.background_executor().timer(Duration::from_secs(10)).await;
-                        let _ = this.update_in(cx, |this, window, cx| {
-                            if this.session.is_none() && this.login.is_none() {
-                                this.resume(server, window, cx);
-                            }
-                        });
-                    })
-                    .detach();
-                }
-            });
-        })
-        .detach();
+                cx.background_executor().timer(Duration::from_secs(10)).await;
+            }
+        }));
     }
 
+    /// `error` says why the open account has to sign in again. Without one it is still good, and is
+    /// offered next to the others.
     fn show_login(&mut self, error: Option<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
         self.end_session();
-        let server = self.settings.server.clone();
-        let view = cx.new(|cx| LoginView::new(server, error, window, cx));
-        let events = cx.subscribe_in(&view, window, |this, _, SignedIn(client, me), window, cx| {
-            raise(window, cx);
-            this.start(client.clone(), me.clone(), window, cx);
+        let key = self.settings.key.clone();
+        let ended = error.is_some();
+        if let Some(key) = key.as_ref().filter(|_| ended) {
+            self.clients.remove(key);
+        }
+        let accounts: Vec<_> = self
+            .settings
+            .accounts()
+            .into_iter()
+            .map(|account| {
+                let offered = !ended || key.as_ref() != Some(&account.key);
+                (account, offered)
+            })
+            .collect();
+        // Whoever adds an account does not want the server they are on already.
+        let adding = !ended && self.settings.me.is_some();
+        let server = self.settings.server.clone().filter(|_| !adding);
+        let view = cx.new(|cx| LoginView::new(server, error, accounts, window, cx));
+        let events = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+            LoginEvent::SignedIn(client, me) => {
+                raise(window, cx);
+                this.start(client.clone(), me.clone(), window, cx);
+            }
+            LoginEvent::Pick(key) => this.switch(key, window, cx),
+            LoginEvent::Remove => this.sign_out(window, cx),
         });
         self.login = Some((view, events));
         cx.notify();
     }
 
+    /// Open another account that is signed in, or go back to the open one from the login page.
+    fn switch(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.settings.key.as_deref() == Some(key);
+        if open && self.session.is_some() || !open && !self.settings.switch(key) {
+            return;
+        }
+        self.end_session();
+        self.login = None;
+        self.settings.save();
+        self.resume(window, cx);
+        cx.notify();
+    }
+
+    /// Whether an answer still is about the open account.
+    fn is_open(&self, client: &Arc<Client>) -> bool {
+        self.session.as_ref().is_some_and(|session| Arc::ptr_eq(&session.client, client))
+    }
+
     fn end_session(&mut self) {
         self.session = None;
+        self.resuming = None;
+        self.ready.clear();
+        self.spin = None;
         *self.images.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.poll = None;
         self.lists = None;
@@ -349,6 +445,7 @@ impl Shell {
         self.lists_loading = false;
         self.live = None;
         self.viewer = None;
+        self.preferences = None;
         self.palette = None;
         self.notifications.clear();
         self.previews.clear();
@@ -358,20 +455,20 @@ impl Shell {
         (self.read, self.pulls, self.issues, self.repos) = (None, None, None, None);
         self.tabs.clear();
         self.closed.clear();
+        self.ahead = None;
+        self.looked_at.clear();
         self.active = None;
     }
 
     fn start(&mut self, client: Arc<Client>, me: User, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.server.as_ref() != Some(&client.base) {
-            self.settings.server = Some(client.base.clone());
-            self.settings.tabs.clear();
-            self.settings.active_tab = None;
-            self.settings.seen = None;
-            self.settings.hidden.clear();
-        }
+        self.settings.enter(&client.base, &client.key, &me);
+        self.settings.issuer = Some(client.issuer.clone());
+        self.clients.insert(client.key.clone(), client.clone());
+        self.check_account(client.clone(), cx);
         *self.images.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(client.clone());
         self.session = Some(Session { client, me });
         self.login = None;
+        self.resuming = None;
         self.offline = None;
         self.tabs = self
             .settings
@@ -385,7 +482,11 @@ impl Shell {
         }
         self.focus.focus(window, cx);
         self.save();
-        if let Some(errand) = self.errand.take() {
+        // One for somebody else was given up when this account was chosen instead.
+        let errand = self.errand.take().filter(|errand| {
+            errand.account.is_empty() || Some(&errand.account) == self.settings.key.as_ref()
+        });
+        if let Some(errand) = errand {
             self.run_errand(errand, window, cx);
         }
         self.load_lists(cx);
@@ -414,6 +515,101 @@ impl Shell {
             }
         }));
         cx.notify();
+    }
+
+    /// A new name or picture, or another address of the server, since they were remembered.
+    fn check_account(&mut self, client: Arc<Client>, cx: &mut Context<Self>) {
+        let job = cx.background_executor().spawn(async move {
+            let issuer = crate::auth::discover(&client.base).ok().map(|server| server.issuer);
+            (client.me().ok(), issuer, client)
+        });
+        cx.spawn(async move |this, cx| {
+            let (me, issuer, client) = job.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(session) = this.session.as_mut().filter(|now| Arc::ptr_eq(&now.client, &client))
+                else {
+                    return;
+                };
+                if let Some(me) = me {
+                    this.settings.me = Some(me.clone());
+                    session.me = me;
+                }
+                // Links are read with it from the next start on.
+                if issuer.is_some() {
+                    this.settings.issuer = issuer;
+                }
+                this.settings.save();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The mouse is about to click on this. Load it now, so that the click finds it done.
+    fn prepare(&mut self, subject: &Subject, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        self.ready.retain(|ready| ready.since.elapsed() < READY_FOR);
+        let open = self.tabs.iter().any(|tab| tab.page.is_some() && tab.subject.same(subject));
+        if open || self.ready.iter().any(|ready| ready.subject.same(subject)) {
+            return;
+        }
+        let (client, subject, me) = (session.client.clone(), subject.clone(), session.me.login.clone());
+        let page = if subject.number == 0 {
+            Page::Repo(cx.new(|cx| RepoView::new(client, subject.repo.clone(), cx)))
+        } else {
+            Page::Issue(cx.new(|cx| IssueView::prepare(client, subject.clone(), me, window, cx)))
+        };
+        if self.ready.len() >= READY {
+            self.ready.remove(0);
+        }
+        self.ready.push(Ready { subject, page, since: Instant::now() });
+    }
+
+    /// Keep a copy of everything that is listed, one after the other, so that even the first click
+    /// on it does not wait. Only what is missing or older than the list is asked for.
+    fn keep_listed(&mut self, cx: &mut Context<Self>) {
+        if self.ahead.is_some() {
+            return;
+        }
+        let Some(session) = &self.session else { return };
+        let listed = |issue: &Issue| (issue.subject(""), Some(issue.updated_at));
+        let groups = |groups: &Option<Groups>| -> Vec<_> {
+            groups.iter().flatten().flat_map(|(_, issues)| issues.iter().map(listed)).collect()
+        };
+        let mut wanted: Vec<_> = self.waiting.iter().map(|item| listed(&item.issue)).collect();
+        wanted.extend(groups(&self.pulls));
+        wanted.extend(
+            self.inbox_items()
+                .iter()
+                .filter_map(|item| Some((item.target()?, item.unread.then_some(item.updated_at)))),
+        );
+        wanted.extend(self.tabs.iter().map(|tab| (tab.subject.clone(), None)));
+        wanted.extend(groups(&self.issues));
+        wanted.retain(|(subject, time)| {
+            subject.number > 0 && self.looked_at.insert(format!("{} {time:?}", subject.path()))
+        });
+        if wanted.is_empty() {
+            return;
+        }
+        let (client, me) = (session.client.clone(), session.me.login.clone());
+        self.ahead = Some(cx.spawn(async move |this, cx| {
+            for (subject, time) in wanted {
+                let client = client.clone();
+                let place = Place::new(&client, &me, &subject.repo, subject.number);
+                let job = cx.background_executor().spawn(async move {
+                    let kept = place.load();
+                    if kept.is_some_and(|kept| time.is_none_or(|time| kept.issue.updated_at >= time)) {
+                        return;
+                    }
+                    // One that cannot be read is simply loaded when it is opened.
+                    if let Ok(details) = client.details(&subject.repo, subject.number) {
+                        place.save(&details);
+                    }
+                });
+                job.await;
+            }
+            let _ = this.update(cx, |this, _| this.ahead = None);
+        }));
     }
 
     fn watch(&mut self, full: bool, cx: &mut Context<Self>) {
@@ -455,8 +651,11 @@ impl Shell {
     }
 
     fn save(&mut self) {
-        self.settings.tabs = self.tabs.iter().map(|tab| tab.subject.clone()).collect();
-        self.settings.active_tab = self.active;
+        // Without a session there are no tabs on the screen, but the account still has some.
+        if self.session.is_some() {
+            self.settings.tabs = self.tabs.iter().map(|tab| tab.subject.clone()).collect();
+            self.settings.active_tab = self.active;
+        }
         self.settings.save();
     }
 
@@ -482,9 +681,14 @@ impl Shell {
 
     fn poll_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(job) = self.fetch_notifications(cx) else { return };
+        let Some(client) = self.session.as_ref().map(|session| session.client.clone()) else { return };
         cx.spawn_in(window, async move |this, cx| {
             let (result, recent) = job.await;
-            let _ = this.update_in(cx, |this, window, cx| this.polled(result, recent, window, cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.is_open(&client) {
+                    this.polled(result, recent, window, cx);
+                }
+            });
         })
         .detach();
     }
@@ -545,6 +749,7 @@ impl Shell {
             }
         }
         self.fetch_previews(announce, window, cx);
+        self.keep_listed(cx);
         cx.notify();
     }
 
@@ -573,22 +778,21 @@ impl Shell {
         if wanted.is_empty() {
             return;
         }
+        let asked = client.clone();
         let job = cx.background_executor().spawn(async move {
             wanted
                 .iter()
-                .filter_map(|item| Some(((item.id, item.stamp()), client.preview(item, &me)?)))
-                .collect::<Vec<_>>()
+                .filter_map(|item| Some(((item.id, item.stamp()), asked.preview(item, &me)?)))
+                .collect::<HashMap<_, _>>()
         });
         let clicked = self.clicked.clone();
-        let base = session.client.base.clone();
         cx.spawn_in(window, async move |this, cx| {
             let previews = job.await;
             let _ = this.update_in(cx, |this, _, cx| {
-                this.previews.extend(previews);
-                this.fill_previews();
+                // Told in any case, somebody who has switched to another account meanwhile would miss it.
                 for item in announce.iter().take(5) {
                     notify::show(
-                        announcement(&base, item, this.previews.get(&(item.id, item.stamp()))),
+                        announcement(&client, item, previews.get(&(item.id, item.stamp()))),
                         clicked.clone(),
                     );
                 }
@@ -598,10 +802,18 @@ impl Shell {
                         announce.len() - 5,
                         t("weitere neue Benachrichtigungen", "more new notifications")
                     );
-                    let click = Errand { link: instance::INBOX.into(), notification: 0 };
+                    let click = Errand {
+                        link: instance::INBOX.into(),
+                        account: client.key.clone(),
+                        ..Errand::default()
+                    };
                     notify::show(Announcement { click, title, body: String::new() }, clicked.clone());
                 }
-                cx.notify();
+                if this.is_open(&client) {
+                    this.previews.extend(previews);
+                    this.fill_previews();
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -704,6 +916,7 @@ impl Shell {
                     this.repos = repos;
                 }
                 this.fill_previews();
+                this.keep_listed(cx);
                 cx.notify();
             });
         }));
@@ -714,8 +927,32 @@ impl Shell {
         if errand.link.is_empty() {
             return;
         }
+        let accounts = self.settings.accounts();
+        // A link from outside does not say whose it is. The open account comes first.
+        let open = self.settings.account();
+        let account = if errand.account.is_empty() && !open.is_some_and(|open| open.owns(&errand.link)) {
+            accounts.iter().find(|account| account.owns(&errand.link)).map(|account| account.key.clone())
+        } else {
+            Some(errand.account.clone()).filter(|key| !key.is_empty())
+        };
+        if let Some(key) = account
+            && self.settings.key.as_ref() != Some(&key)
+        {
+            if accounts.iter().any(|account| account.key == key) {
+                self.errand = Some(Errand { account: key.clone(), ..errand });
+                self.switch(&key, window, cx);
+            } else if errand.link != instance::INBOX {
+                // Signed out since. The number of the notification means nothing to anybody else.
+                self.open_link(&errand.link, window, cx);
+            }
+            return;
+        }
         if self.session.is_none() {
             self.errand = Some(errand);
+            // Only the page for adding an account is in the way.
+            if let Some(key) = self.settings.key.clone().filter(|key| self.clients.contains_key(key)) {
+                self.switch(&key, window, cx);
+            }
             return;
         }
         if errand.link == instance::INBOX {
@@ -774,10 +1011,15 @@ impl Shell {
             item.unread = false;
         }
         self.notifications.retain(|item| item.id != id);
-        let job = cx.background_executor().spawn(async move { client.mark_read(id) });
+        let asked = client.clone();
+        let job = cx.background_executor().spawn(async move { asked.mark_read(id) });
         cx.spawn_in(window, async move |this, cx| {
             if let Err(error) = job.await {
-                let _ = this.update_in(cx, |this, window, cx| this.failed(&error, window, cx));
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.is_open(&client) {
+                        this.failed(&error, window, cx);
+                    }
+                });
             }
         })
         .detach();
@@ -789,10 +1031,12 @@ impl Shell {
         // Only what is on screen: something newer must not disappear unseen.
         let Some(until) = self.notifications.iter().map(|item| item.updated_at).max() else { return };
         let client = session.client.clone();
-        let job = cx.background_executor().spawn(async move { client.mark_all_read(until) });
+        let asked = client.clone();
+        let job = cx.background_executor().spawn(async move { asked.mark_all_read(until) });
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
+                _ if !this.is_open(&client) => {}
                 Ok(()) => {
                     this.poll_now(window, cx);
                     this.load_lists(cx);
@@ -847,7 +1091,20 @@ impl Shell {
         } else if tab.page.is_none() {
             let (client, subject, me) =
                 (session.client.clone(), tab.subject.clone(), session.me.login.clone());
-            if subject.number == 0 {
+            let ready = self.ready.iter().position(|ready| ready.subject.same(&subject));
+            if let Some(ready) = ready.map(|index| self.ready.remove(index)) {
+                match &ready.page {
+                    Page::Issue(view) => {
+                        tab._events = Some(cx.subscribe_in(view, window, Self::issue_event));
+                        view.update(cx, |view, cx| view.wake(jump, cx));
+                    }
+                    Page::Repo(view) if ready.since.elapsed() > LIVE => {
+                        view.update(cx, |view, cx| view.refresh(cx));
+                    }
+                    Page::Repo(_) => {}
+                }
+                tab.page = Some(ready.page);
+            } else if subject.number == 0 {
                 tab.page = Some(Page::Repo(cx.new(|cx| RepoView::new(client, subject.repo, cx))));
             } else {
                 let view = cx.new(|cx| IssueView::new(client, subject, me, jump, window, cx));
@@ -932,6 +1189,39 @@ impl Shell {
         cx.notify();
     }
 
+    fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((preferences, _)) = &self.preferences {
+            return preferences.clone().update(cx, |preferences, cx| preferences.close(window, cx));
+        }
+        if self.session.is_none() {
+            return;
+        }
+        if self.palette.is_some() {
+            self.toggle_palette(window, cx);
+        }
+        let review = self.settings.review;
+        let preferences = cx.new(|cx| Preferences::new(review, window, cx));
+        let events = [
+            cx.subscribe(&preferences, |this, _, Changed(review): &Changed, cx| {
+                this.settings.review = *review;
+                this.settings.save();
+                cx.set_global(*review);
+                this.ready.clear();
+                for tab in &this.tabs {
+                    if let Some(Page::Issue(view)) = &tab.page {
+                        view.update(cx, |view, cx| view.review_changed(cx));
+                    }
+                }
+            }),
+            cx.subscribe(&preferences, |this, _, _: &DismissEvent, cx| {
+                this.preferences = None;
+                cx.notify();
+            }),
+        ];
+        self.preferences = Some((preferences, events));
+        cx.notify();
+    }
+
     pub fn open_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         let embedded = url.strip_prefix(crate::markdown::IMAGE_LINK);
         let src = embedded.unwrap_or(url);
@@ -986,8 +1276,14 @@ impl Shell {
         if subject.title.is_empty() {
             subject.title = subject.path();
         }
-        let server = session.client.base.clone();
-        let chosen = self.settings.folders.get(&subject.repo).filter(|folder| folder.is_dir()).cloned();
+        let client = session.client.clone();
+        let server = client.base.clone();
+        let chosen = self
+            .settings
+            .folders
+            .get(&store::folder_key(&server, &subject.repo))
+            .filter(|folder| folder.is_dir())
+            .cloned();
         self.handing_over.push(spot.clone());
         self.say(t("T3 Code wird geöffnet…", "Opening T3 Code…"), false, cx);
         let job = cx.background_executor().spawn({
@@ -1020,7 +1316,8 @@ impl Shell {
                         };
                         this.say(text, false, cx);
                     }
-                    Ok(None) => this.pick_folder(spot, true, window, cx),
+                    Ok(None) if this.is_open(&client) => this.pick_folder(spot, true, window, cx),
+                    Ok(None) => {}
                     Err(error) => this.say(format!("{error:#}"), true, cx),
                 }
             });
@@ -1030,6 +1327,7 @@ impl Shell {
 
     /// `then_run` goes on with "Do in T3 Code" once a folder is chosen.
     fn pick_folder(&mut self, spot: Spot, then_run: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.session.as_ref().map(|session| session.client.clone()) else { return };
         let question = format!("{} {}", t("Lokaler Klon von", "Local clone of"), spot.subject.repo);
         self.say(question.clone(), false, cx);
         let picked = cx.prompt_for_paths(PathPromptOptions {
@@ -1044,9 +1342,9 @@ impl Shell {
                 Ok(Ok(Some(folders))) => {
                     let Some(folder) = folders.into_iter().next() else { return };
                     this.say(format!("{}: {}", spot.subject.repo, folder.display()), false, cx);
-                    this.settings.folders.insert(spot.subject.repo.clone(), folder);
+                    this.settings.folders.insert(store::folder_key(&client.base, &spot.subject.repo), folder);
                     this.save();
-                    if then_run {
+                    if then_run && this.is_open(&client) {
                         this.hand_over(spot, true, window, cx);
                     }
                 }
@@ -1083,6 +1381,9 @@ impl Shell {
         if self.session.is_none() {
             return;
         }
+        if let Some(Prepare(subject)) = any.downcast_ref() {
+            return self.prepare(subject, window, cx);
+        }
         let previous_section = self.section;
         if let Some(OpenLink(url)) = any.downcast_ref() {
             self.open_link(url, window, cx);
@@ -1113,9 +1414,9 @@ impl Shell {
         } else if any.is::<TogglePalette>() {
             self.toggle_palette(window, cx);
         } else if any.is::<PaletteUp>() {
-            self.palette_step(-1, cx);
+            self.palette_step(-1, window, cx);
         } else if any.is::<PaletteDown>() {
-            self.palette_step(1, cx);
+            self.palette_step(1, window, cx);
         } else if any.is::<CloseTab>() {
             if let Some(active) = self.active {
                 self.close(active, window, cx);
@@ -1147,27 +1448,46 @@ impl Shell {
                 }
             }
             self.save();
+        } else if any.is::<ToggleSettings>() {
+            self.toggle_settings(window, cx);
         } else if any.is::<SignOut>() {
-            if let Some(server) = &self.settings.server {
-                store::delete_tokens(server);
-            }
-            self.settings = Settings {
-                server: self.settings.server.clone(),
-                light: self.settings.light,
-                side_width: self.settings.side_width,
-                folders: self.settings.folders.clone(),
-                unread_only: self.settings.unread_only,
-                fold_waiting: self.settings.fold_waiting,
-                fold_news: self.settings.fold_news,
-                ..Settings::default()
-            };
-            self.settings.save();
+            self.sign_out(window, cx);
+        } else if any.is::<AddAccount>() {
             self.show_login(None, window, cx);
+        } else if let Some(SwitchAccount(key)) = any.downcast_ref() {
+            self.switch(key, window, cx);
         }
         if self.section != previous_section {
             self.refresh_section(cx);
         }
         cx.notify();
+    }
+
+    /// Only the open account. The next one takes its place, if there is one.
+    fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_session();
+        if let Some(key) = self.settings.key.clone() {
+            store::delete_tokens(&key);
+            crate::history::forget(&key);
+            self.clients.remove(&key);
+        }
+        self.settings.leave();
+        self.settings.save();
+        match self.settings.accounts().first() {
+            Some(next) => {
+                let (key, name) = (next.key.clone(), format!("{} · {}", next.me.login, next.host()));
+                self.switch(&key, window, cx);
+                self.say(
+                    format!("{} {name}", t("Abgemeldet. Jetzt offen:", "Signed out. Now open:")),
+                    false,
+                    cx,
+                );
+            }
+            None => {
+                crate::history::forget_all();
+                self.show_login(None, window, cx);
+            }
+        }
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1229,13 +1549,16 @@ impl Shell {
         self.open(subject, comment.map_or(Jump::Default, Jump::Comment), window, cx);
     }
 
-    fn palette_step(&mut self, by: isize, cx: &mut Context<Self>) {
-        let count = self.palette_items(cx).len();
+    fn palette_step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.palette_items(cx);
+        let count = items.len();
         if let Some(palette) = &mut self.palette
             && count > 0
         {
             palette.selected = (palette.selected as isize + by).rem_euclid(count as isize) as usize;
             palette.scroll.scroll_to_item(palette.selected);
+            let next = &items[palette.selected];
+            self.prepare(next, window, cx);
         }
     }
 
@@ -1354,11 +1677,37 @@ impl Shell {
                         .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleTheme), cx)),
                     )
                     .child(
+                        icon_button("settings", "gear", t("Einstellungen", "Settings"))
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSettings), cx)),
+                    )
+                    .child(
                         icon_button("sign-out", "sign-out", t("Abmelden", "Sign out"))
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(SignOut), cx)),
                     )
-                    .child(avatar(&me, 26.)),
+                    .child(self.account_button(&me)),
             )
+    }
+
+    /// Your picture. A click on it lists the accounts.
+    fn account_button(&self, me: &User) -> impl IntoElement + use<> {
+        let (accounts, open) = (self.settings.accounts(), self.settings.key.clone());
+        Button::new("accounts")
+            .ghost()
+            .size(px(30.))
+            .rounded(px(15.))
+            .child(avatar(me, 26.))
+            .tooltip(t("Konto wechseln", "Switch account"))
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let menu = accounts.iter().fold(menu.min_w(px(240.)), |menu, account| {
+                    let label = account.clone();
+                    menu.item(
+                        PopupMenuItem::element(move |_, _| account_label(&label).py(px(4.)))
+                            .checked(open.as_ref() == Some(&account.key))
+                            .action(Box::new(SwitchAccount(account.key.clone()))),
+                    )
+                });
+                menu.separator().menu(t("Konto hinzufügen…", "Add account…"), Box::new(AddAccount))
+            })
     }
 
     fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1484,6 +1833,7 @@ impl Shell {
                         let menu = subject.clone();
                         let open = repo.open_pr_counter;
                         list_row(index, is_current(&subject))
+                            .child(aim::subject(&subject))
                             .child(icon(if repo.private { "lock" } else { "repo" }).mt(px(2.)))
                             .child(
                                 v_flex()
@@ -1751,6 +2101,7 @@ impl Shell {
             note,
             says,
         )
+        .child(aim::subject(&subject))
         .on_click(cx.listener(move |this, _, window, cx| this.open(target.clone(), jump, window, cx)))
         .on_mouse_down(
             MouseButton::Middle,
@@ -1795,6 +2146,7 @@ impl Shell {
             None,
             says,
         )
+        .children(target.as_ref().map(aim::subject))
         .on_click(cx.listener(move |this, _, window, cx| this.open_notification(id, window, cx)))
         .on_mouse_down(
             MouseButton::Middle,
@@ -1867,6 +2219,7 @@ impl Shell {
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                     })
+                    .child(aim::subject(subject))
                     .child(subject_icon(subject))
                     .children(number.map(|number| {
                         div()
@@ -2017,6 +2370,7 @@ impl Shell {
                                 let title = if subject.number == 0 { &subject.repo } else { &subject.title };
                                 h_flex()
                                     .id(index)
+                                    .relative()
                                     .flex_none()
                                     .h(px(36.))
                                     .px(px(10.))
@@ -2025,6 +2379,7 @@ impl Shell {
                                     .cursor_pointer()
                                     .when(index == palette.selected, |this| this.bg(c(p().popup_hover)))
                                     .hover(|style| style.bg(c(p().popup_hover)))
+                                    .child(aim::subject(&subject))
                                     .child(subject_icon(&subject))
                                     .child(div().flex_1().min_w_0().truncate().child(title.clone()))
                                     .child(meta(place).flex_none())
@@ -2108,7 +2463,7 @@ fn merged(unread: &[Notification], recent: Vec<Notification>) -> Vec<Notificatio
     all
 }
 
-fn announcement(base: &str, item: &Notification, preview: Option<&Preview>) -> Announcement {
+fn announcement(client: &Client, item: &Notification, preview: Option<&Preview>) -> Announcement {
     let what = match item.subject.state.as_str() {
         _ if preview.is_some_and(|preview| preview.mention) => t("Erwähnt dich", "Mentions you"),
         "merged" => t("Gemergt", "Merged"),
@@ -2129,13 +2484,13 @@ fn announcement(base: &str, item: &Notification, preview: Option<&Preview>) -> A
         Some(subject) => {
             let event = preview.and_then(|preview| preview.event);
             let message = event.map(|id| Message { id, ..Message::default() });
-            format!("{base}/{}", Spot { subject, message }.path())
+            format!("{}/{}", client.base, Spot { subject, message }.path())
         }
         // Commits and notices about repositories are web pages.
-        None if item.subject.html_url.is_empty() => format!("{base}/{}", item.repository.full_name),
+        None if item.subject.html_url.is_empty() => format!("{}/{}", client.base, item.repository.full_name),
         None => item.subject.html_url.clone(),
     };
-    let click = Errand { link, notification: item.id };
+    let click = Errand { link, notification: item.id, account: client.key.clone() };
     Announcement { click, title: format!("{what}: {place}"), body }
 }
 
@@ -2209,6 +2564,7 @@ fn focus_window(rule: String, cx: &mut Context<Shell>) {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        aim::clear();
         let base = v_flex()
             .size_full()
             .track_focus(&self.focus)
@@ -2270,6 +2626,10 @@ impl Render for Shell {
                     .child(self.side_edge(cx))
                     .child(self.main(cx)),
             )
+            .children(
+                (self.palette.is_some() || self.preferences.is_some() || self.viewer.is_some())
+                    .then(aim::cover),
+            )
             .children(self.palette.as_ref().map(|palette| self.palette_view(palette, cx)))
             .children(self.notice.clone().map(|(text, error)| {
                 div().absolute().bottom(px(76.)).left_0().right_0().flex().justify_center().child(
@@ -2291,7 +2651,9 @@ impl Render for Shell {
                         })),
                 )
             }))
+            .children(self.preferences.as_ref().map(|(preferences, _)| preferences.clone()))
             .children(self.viewer.as_ref().map(|(viewer, _)| viewer.clone()))
+            .child(aim::watch())
     }
 }
 
@@ -2318,7 +2680,7 @@ mod tests {
                 for event in [None, Some(77)] {
                     let user = User::default();
                     let preview = Preview { user, text: String::new(), event, mention: false };
-                    let click = announcement(base, &item(3, 1, true, kind), Some(&preview)).click;
+                    let click = announcement(&client, &item(3, 1, true, kind), Some(&preview)).click;
                     let (subject, comment) = client.parse_link(&click.link).unwrap();
                     assert_eq!((subject.repo.as_str(), subject.number, subject.kind), ("o/r", 3, expected));
                     assert_eq!((comment, click.notification), (event, 3));
