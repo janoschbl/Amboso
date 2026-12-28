@@ -1199,11 +1199,13 @@ impl IssueView {
         let picker = Popover::new(("reactions", id as u64))
             .anchor(Anchor::TopRight)
             .trigger(
-                Button::new("smile")
+                Button::new(("smile", id as u64))
+                    .invisible()
+                    .group_hover("message", |style| style.visible())
                     .ghost()
                     .h(px(22.))
                     .px(px(5.))
-                    .label("☺")
+                    .child(icon("smiley"))
                     .tooltip(t("Reagieren", "Add reaction"))
                     .disabled(busy),
             )
@@ -1224,32 +1226,28 @@ impl IssueView {
                     }))
                 }))
             });
-        h_flex().gap(px(2.)).child(picker).children(REACTIONS.iter().enumerate().filter_map(
-            |(i, &(name, emoji))| {
+        h_flex()
+            .gap(px(2.))
+            .children(REACTIONS.iter().enumerate().filter_map(|(i, &(name, emoji))| {
                 let users: Vec<_> =
                     items.iter().filter(|r| r.content == name).map(|r| r.user.login.as_str()).collect();
-                if users.is_empty() && name != "heart" {
+                if users.is_empty() {
                     return None;
                 }
-                let label =
-                    if users.is_empty() { "♡".to_owned() } else { format!("{emoji} {}", users.len()) };
+                let label = format!("{emoji} {}", users.len());
                 Some(
                     Button::new((name, id as u64))
                         .ghost()
                         .h(px(22.))
                         .px(px(5.))
                         .label(label)
-                        .tooltip(if users.is_empty() {
-                            t("Herz", "Heart").to_string()
-                        } else {
-                            users.join(", ")
-                        })
+                        .tooltip(users.join(", "))
                         .selected(mine[i])
                         .disabled(busy)
                         .on_click(cx.listener(move |this, _, _, cx| this.react(id, Some(name), cx))),
                 )
-            },
-        ))
+            }))
+            .child(picker)
     }
 
     fn row(&mut self, index: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1335,20 +1333,28 @@ impl IssueView {
             line.child(div().flex_1()).child(self.reaction_bar(id, cx))
         });
         let highlighted = self.highlight == Some(row.id);
-        let head = h_flex().id(("message", index)).items_start().w_full().gap(px(12.)).child(left).child(
-            v_flex().flex_1().min_w_0().gap(px(6.)).child(line).when_some(row.text.as_ref(), |this, text| {
-                this.child(
-                    div()
-                        .px(px(14.))
-                        .py(px(10.))
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(if highlighted { c(p().accent) } else { transparent_black() })
-                        .bg(c(if own && row.id != 0 { p().own_comment } else { p().raised }))
-                        .child(markdown(text)),
-                )
-            }),
-        );
+        let head = h_flex()
+            .id(("message", index))
+            .group("message")
+            .items_start()
+            .w_full()
+            .gap(px(12.))
+            .child(left)
+            .child(v_flex().flex_1().min_w_0().gap(px(6.)).child(line).when_some(
+                row.text.as_ref(),
+                |this, text| {
+                    this.child(
+                        div()
+                            .px(px(14.))
+                            .py(px(10.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(if highlighted { c(p().accent) } else { transparent_black() })
+                            .bg(c(if own && row.id != 0 { p().own_comment } else { p().raised }))
+                            .child(markdown(text)),
+                    )
+                },
+            ));
         // Labels, pushes and the like say nothing of their own, so their menu is about the whole.
         let head = if speech {
             head.context_menu(self.menu_of(row.message(), row.text.as_ref())).into_any_element()

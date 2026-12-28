@@ -48,6 +48,7 @@ icons![
     "repo-push",
     "search",
     "share-android",
+    "smiley",
     "sign-out",
     "skip",
     "sun",
