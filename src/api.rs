@@ -587,6 +587,12 @@ pub fn token_request(base: &str, form: &[(&str, &str)]) -> Result<Tokens> {
     })
 }
 
+#[derive(Deserialize)]
+pub struct Reaction {
+    pub content: String,
+    pub user: User,
+}
+
 pub struct Client {
     pub base: String,
     pub issuer: String,
@@ -965,6 +971,21 @@ impl Client {
         reply["id"].as_i64().filter(|id| *id > 0).context("Missing comment ID")
     }
 
+    pub fn reactions(
+        &self,
+        repo: &str,
+        number: u64,
+        id: i64,
+        change: Option<(&str, bool)>,
+    ) -> Result<Vec<Reaction>> {
+        let target = if id == 0 { number.to_string() } else { format!("comments/{id}") };
+        let path = format!("/repos/{repo}/issues/{target}/reactions");
+        if let Some((name, remove)) = change {
+            self.call(if remove { "DELETE" } else { "POST" }, &path, Some(&json!({"content": name})))?;
+        }
+        Ok(self.get::<Option<Vec<Reaction>>>(&path)?.unwrap_or_default())
+    }
+
     pub fn delete_comment(&self, repo: &str, id: i64) -> Result<()> {
         self.call("DELETE", &format!("/repos/{repo}/issues/comments/{id}"), None).map(drop)
     }
@@ -1290,6 +1311,11 @@ mod tests {
                 ("POST", "7/comments", r#"{"id":42}"#),
                 ("POST", "comments/42/assets", r#"{"browser_download_url":"https://g/attachments/abc"}"#),
                 ("PATCH", "comments/42", "{}"),
+                ("GET", "7/reactions", "[]"),
+                ("POST", "comments/42/reactions", "{}"),
+                ("GET", "comments/42/reactions", r#"[{"content":"heart","user":{"login":"ada"}}]"#),
+                ("DELETE", "comments/42/reactions", ""),
+                ("GET", "comments/42/reactions", "null"),
                 ("DELETE", "comments/42", ""),
             ] {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -1311,6 +1337,11 @@ mod tests {
                         String::from_utf8_lossy(&bytes).contains(r#"name="attachment"; filename="app.png""#)
                     );
                     assert!(bytes.windows(8).any(|w| w == b"\x89PNG\r\n\x1a\n"));
+                } else if path.ends_with("reactions") && method != "GET" {
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                        serde_json::json!({"content":"heart"})
+                    );
                 } else if method == "PATCH" {
                     assert_eq!(
                         serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["body"],
@@ -1328,6 +1359,10 @@ mod tests {
         let id = client.comment("o/r", 7, "hello").unwrap();
         let markdown = client.upload_image("o/r", id, std::path::Path::new("assets/app.png")).unwrap();
         client.edit_comment("o/r", id, &markdown).unwrap();
+        assert!(client.reactions("o/r", 7, 0, None).unwrap().is_empty());
+        let added = client.reactions("o/r", 7, id, Some(("heart", false))).unwrap();
+        assert_eq!(added[0].user.login, "ada");
+        assert!(client.reactions("o/r", 7, id, Some(("heart", true))).unwrap().is_empty());
         client.delete_comment("o/r", id).unwrap();
         server.join().unwrap();
     }

@@ -183,7 +183,20 @@ struct Files {
     rows: Vec<DiffRow>,
 }
 
+const REACTIONS: [(&str, &str); 8] = [
+    ("+1", "👍"),
+    ("-1", "👎"),
+    ("laugh", "😆"),
+    ("hooray", "🎉"),
+    ("confused", "😕"),
+    ("heart", "❤️"),
+    ("rocket", "🚀"),
+    ("eyes", "👀"),
+];
+
 pub struct IssueView {
+    reactions: HashMap<i64, Vec<crate::api::Reaction>>,
+    reacting: HashSet<i64>,
     client: Arc<Client>,
     pub subject: Subject,
     me: String,
@@ -276,6 +289,8 @@ impl IssueView {
             }
         }));
         let mut this = Self {
+            reactions: HashMap::new(),
+            reacting: HashSet::new(),
             client,
             subject,
             me,
@@ -400,6 +415,7 @@ impl IssueView {
 
     fn show(&mut self, details: Details, cx: &mut Context<Self>) {
         self.error = None;
+        self.reactions.retain(|id, _| self.reacting.contains(id));
         let subject = details.issue.subject(&self.subject.repo);
         if subject != self.subject {
             self.subject = subject.clone();
@@ -1129,8 +1145,119 @@ impl IssueView {
         }
     }
 
+    fn react(&mut self, id: i64, name: Option<&'static str>, cx: &mut Context<Self>) {
+        if !self.reacting.insert(id) {
+            return;
+        }
+        let client = self.client.clone();
+        let repo = self.subject.repo.clone();
+        let number = self.subject.number;
+        let change = name.map(|name| {
+            let mine = self
+                .reactions
+                .get(&id)
+                .into_iter()
+                .flatten()
+                .any(|r| r.content == name && r.user.login == self.me);
+            (name, mine)
+        });
+        let job = cx.background_executor().spawn(async move { client.reactions(&repo, number, id, change) });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.reacting.remove(&id);
+                match result {
+                    Ok(items) => {
+                        this.reactions.insert(id, items);
+                    }
+                    Err(error) => {
+                        this.reactions.entry(id).or_default();
+                        if change.is_some() {
+                            this.send_error = Some(format!("{error:#}").into());
+                        }
+                        if error.is::<SignedOut>() {
+                            cx.emit(IssueEvent::SignedOut);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        if change.is_some() {
+            cx.notify();
+        }
+    }
+
+    fn reaction_bar(&self, id: i64, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        use gpui_kit::component::{Selectable as _, popover::Popover};
+        let view = cx.weak_entity();
+        let busy = self.reacting.contains(&id);
+        let items = self.reactions.get(&id).map(Vec::as_slice).unwrap_or_default();
+        let mine =
+            REACTIONS.map(|(name, _)| items.iter().any(|r| r.content == name && r.user.login == self.me));
+        let picker = Popover::new(("reactions", id as u64))
+            .anchor(Anchor::TopRight)
+            .trigger(
+                Button::new("smile")
+                    .ghost()
+                    .h(px(22.))
+                    .px(px(5.))
+                    .label("☺")
+                    .tooltip(t("Reagieren", "Add reaction"))
+                    .disabled(busy),
+            )
+            .content(move |_, _, cx| {
+                v_flex().children((0..2).map(|row| {
+                    h_flex().children((row * 4..row * 4 + 4).map(|i| {
+                        let (name, emoji) = REACTIONS[i];
+                        let view = view.clone();
+                        Button::new(name)
+                            .ghost()
+                            .size(px(38.))
+                            .selected(mine[i])
+                            .child(div().text_size(px(19.)).child(emoji))
+                            .on_click(cx.listener(move |state, _, window, cx| {
+                                state.dismiss(window, cx);
+                                let _ = view.update(cx, |this, cx| this.react(id, Some(name), cx));
+                            }))
+                    }))
+                }))
+            });
+        h_flex().gap(px(2.)).child(picker).children(REACTIONS.iter().enumerate().filter_map(
+            |(i, &(name, emoji))| {
+                let users: Vec<_> =
+                    items.iter().filter(|r| r.content == name).map(|r| r.user.login.as_str()).collect();
+                if users.is_empty() && name != "heart" {
+                    return None;
+                }
+                let label =
+                    if users.is_empty() { "♡".to_owned() } else { format!("{emoji} {}", users.len()) };
+                Some(
+                    Button::new((name, id as u64))
+                        .ghost()
+                        .h(px(22.))
+                        .px(px(5.))
+                        .label(label)
+                        .tooltip(if users.is_empty() {
+                            t("Herz", "Heart").to_string()
+                        } else {
+                            users.join(", ")
+                        })
+                        .selected(mine[i])
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, _, cx| this.react(id, Some(name), cx))),
+                )
+            },
+        ))
+    }
+
     fn row(&mut self, index: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.rows.get(index) else { return div().into_any_element() };
+        if matches!(row.kind, RowKind::Speech) && !self.reactions.contains_key(&row.id) {
+            self.react(row.id, None, cx);
+        }
+        let row = &self.rows[index];
         let time = meta(ago(row.time));
         let name = div().font_weight(FontWeight::SEMIBOLD).child(row.user.login.clone());
         let speech = match row.kind {
@@ -1204,6 +1331,9 @@ impl IssueView {
                 }
             },
         );
+        let line = line.when(matches!(row.kind, RowKind::Speech), |line| {
+            line.child(div().flex_1()).child(self.reaction_bar(id, cx))
+        });
         let highlighted = self.highlight == Some(row.id);
         let head = h_flex().id(("message", index)).items_start().w_full().gap(px(12.)).child(left).child(
             v_flex().flex_1().min_w_0().gap(px(6.)).child(line).when_some(row.text.as_ref(), |this, text| {
