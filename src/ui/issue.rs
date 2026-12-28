@@ -1446,6 +1446,7 @@ impl IssueView {
                         Button::new(name)
                             .ghost()
                             .size(px(38.))
+                            .p_0()
                             .selected(mine[i])
                             .child(div().text_size(px(19.)).child(emoji))
                             .on_click(cx.listener(move |state, _, window, cx| {

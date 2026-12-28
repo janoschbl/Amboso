@@ -1694,6 +1694,8 @@ impl Shell {
         Button::new("accounts")
             .ghost()
             .size(px(30.))
+            // The usual padding of a button leaves only a strip of the picture.
+            .p_0()
             .rounded(px(15.))
             .child(avatar(me, 26.))
             .tooltip(t("Konto wechseln", "Switch account"))
