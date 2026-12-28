@@ -2,26 +2,20 @@
 
 use futures::channel::mpsc::UnboundedSender;
 
-use crate::api::Subject;
 use crate::i18n::t;
-
-/// What a click on a notification opens. The server may have dropped the notification by then,
-/// because it was read elsewhere, so the place in the conversation travels along.
-#[derive(Clone)]
-pub struct Click {
-    pub id: i64,
-    pub place: Option<(Subject, Option<i64>)>,
-}
+use crate::instance::Errand;
 
 pub struct Announcement {
-    pub click: Click,
+    /// What a click opens. The server may have dropped the notification by then, because it was
+    /// read elsewhere, so the link travels along.
+    pub click: Errand,
     pub title: String,
     pub body: String,
 }
 
 /// Shows one notification. Clicking it sends `click`. Waits on a thread of its own, because it stays
 /// until the user reacts.
-pub fn show(announcement: Announcement, clicked: UnboundedSender<Click>) {
+pub fn show(announcement: Announcement, clicked: UnboundedSender<Errand>) {
     std::thread::spawn(move || {
         let mut notification = notify_rust::Notification::new();
         notification
@@ -35,6 +29,12 @@ pub fn show(announcement: Announcement, clicked: UnboundedSender<Click>) {
                 .icon("amboso")
                 .hint(notify_rust::Hint::DesktopEntry("amboso".into()))
                 .action("default", t("Öffnen", "Open"));
+            // Omarchy runs this instead, also from a popup that is long gone or after the app quit.
+            if let Some(command) = announcement.click.command()
+                && let Ok(command) = serde_json::to_string(&command)
+            {
+                notification.hint(notify_rust::Hint::Custom("omarchy-exec-argv".into(), command));
+            }
             match notification.show() {
                 Ok(handle) => handle.wait_for_action(|action| {
                     if action == "default" {

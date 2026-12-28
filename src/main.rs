@@ -7,6 +7,7 @@ mod assets;
 mod auth;
 mod diff;
 mod i18n;
+mod instance;
 mod markdown;
 mod notify;
 mod store;
@@ -37,7 +38,16 @@ macro_rules! route {
 }
 
 fn main() {
-    gpui_kit::application().with_assets(assets::Assets).run(|cx| {
+    let errand = instance::Errand::from_args(std::env::args().skip(1));
+    let (errands, inbox) = futures::channel::mpsc::unbounded();
+    let own = errands.clone();
+    if !instance::claim(&errand, move |errand| {
+        let _ = own.unbounded_send(errand);
+    }) {
+        return;
+    }
+    let _ = errands.unbounded_send(errand);
+    gpui_kit::application().with_assets(assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
         theme::load_fonts(cx);
         theme::apply(true, cx);
@@ -54,7 +64,7 @@ fn main() {
         };
         let opened = gpui_kit::open_window(options, cx, |window, cx| {
             window.set_window_title("Amboso");
-            cx.new(|cx| Shell::new(images, window, cx))
+            cx.new(|cx| Shell::new(images, (errands, inbox), window, cx))
         });
         let (window, shell) = match opened {
             Ok(opened) => opened,

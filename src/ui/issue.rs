@@ -8,6 +8,7 @@ use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::{RangeHighlight, TextViewState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -29,7 +30,9 @@ use crate::theme::{self, MONO_FONT, c, ca, p};
 /// Where a freshly opened tab lands.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Jump {
-    Top,
+    /// Nowhere in particular: a new tab starts at the end of the conversation, or at the top when
+    /// nobody has said anything yet. A tab that is already open stays where it is.
+    Default,
     Comment(i64),
     /// The newest thing somebody else did. The server's notifications only name the newest plain
     /// comment, which is an old one when the news is a review, a merge or a push.
@@ -388,7 +391,13 @@ impl IssueView {
             },
             Some(Jump::News) => self.go_to_row(self.news_row()),
             Some(Jump::End) => self.go_to_row(self.rows.len().saturating_sub(1)),
-            Some(Jump::Top) => {}
+            Some(Jump::Default) => {
+                let said = self.rows.iter().skip(1).any(|row| row.text.is_some() || !row.inline.is_empty());
+                if said {
+                    // Past the last entry: the list stops with that one at the bottom.
+                    self.list.scroll_to(ListOffset { item_ix: self.rows.len(), offset_in_item: px(0.) });
+                }
+            }
             None => {
                 if let Some(first) = added.filter(|_| at_end) {
                     self.go_to_row(first);
@@ -453,10 +462,9 @@ impl IssueView {
 
     fn go_to_row(&mut self, index: usize) {
         self.highlight = self.rows.get(index).map(|row| row.id);
-        // A little of the entry before stays visible, so the place in the conversation is clear.
-        let offset = if index == 0 { px(0.) } else { px(-28.) };
+        // Exactly to its top. Scrolling a bit further up, by pixels, goes wrong in a new tab: the
+        // rows above are not measured yet, and the list ends up at the very end instead.
         self.list.scroll_to(ListOffset { item_ix: index, offset_in_item: px(0.) });
-        self.list.scroll_by(offset);
     }
 
     fn turn_to(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -1018,7 +1026,7 @@ impl IssueView {
                     )
                     .child(self.reply(cx)),
             )
-            .when(wide && has_facts(details), |this| this.child(sidebar(details)))
+            .when(wide, |this| this.child(sidebar(details)))
             .into_any_element()
     }
 
@@ -1559,6 +1567,13 @@ fn sidebar(details: &Details) -> impl IntoElement + use<> {
         )
     };
     let reviewers = reviewers(details);
+    let participants = participants(details);
+    let person = |user: &User| {
+        h_flex()
+            .gap(px(8.))
+            .child(avatar(user, 20.))
+            .child(div().flex_1().min_w_0().text_size(px(13.)).truncate().child(user.login.clone()))
+    };
     v_flex()
         .id("details")
         .w(px(204.))
@@ -1571,17 +1586,24 @@ fn sidebar(details: &Details) -> impl IntoElement + use<> {
         .border_color(c(p().border))
         .overflow_y_scroll()
         .when(!reviewers.is_empty(), |this| {
-            this.child(group("Reviews").children(reviewers.into_iter().map(|(user, state)| {
-                let (name, color, text) = match state {
-                    Some("APPROVED") => ("check-circle-fill", p().green, t("Freigegeben", "Approved")),
-                    Some("REQUEST_CHANGES") => {
-                        ("x-circle-fill", p().red, t("Will Änderungen", "Requested changes"))
-                    }
-                    Some(_) => ("comment", p().text_muted, t("Hat kommentiert", "Commented")),
-                    None => ("dot-fill", p().amber, t("Angefragt", "Requested")),
-                };
-                fact(name, color, user, text.to_owned())
-            })))
+            this.child(group("Reviews").children(reviewers.into_iter().enumerate().map(
+                |(index, (user, state))| {
+                    let (name, color, text) = match state {
+                        Some("APPROVED") => ("check-circle-fill", p().green, t("Freigegeben", "Approved")),
+                        Some("REQUEST_CHANGES") => {
+                            ("x-circle-fill", p().red, t("Will Änderungen", "Requested changes"))
+                        }
+                        Some(_) => ("comment", p().text_muted, t("Hat kommentiert", "Commented")),
+                        None => ("dot-fill", p().amber, t("Angefragt", "Requested")),
+                    };
+                    person(&user).child(
+                        div()
+                            .id(("verdict", index))
+                            .child(icon(name).text_color(c(color)))
+                            .tooltip(move |window, cx| Tooltip::new(text).build(window, cx)),
+                    )
+                },
+            )))
         })
         .when(!details.checks.is_empty(), |this| {
             this.child(group("Checks").children(details.checks.iter().enumerate().map(|(index, check)| {
@@ -1613,44 +1635,77 @@ fn sidebar(details: &Details) -> impl IntoElement + use<> {
             })))
         })
         .when(!details.issue.assignees.is_empty(), |this| {
-            this.child(group(t("Zugewiesen", "Assigned")).children(details.issue.assignees.iter().map(
-                |user| {
-                    h_flex()
-                        .gap(px(8.))
-                        .child(avatar(user, 16.))
-                        .child(div().text_size(px(13.)).truncate().child(user.login.clone()))
-                },
-            )))
+            this.child(
+                group(t("Zugewiesen", "Assigned")).children(details.issue.assignees.iter().map(person)),
+            )
+        })
+        .when(!participants.is_empty(), |this| {
+            let title = match participants.len() {
+                1 => t("1 Beteiligter", "1 participant").to_owned(),
+                count => format!("{count} {}", t("Beteiligte", "participants")),
+            };
+            this.child(v_flex().gap(px(8.)).child(meta(title).font_weight(FontWeight::SEMIBOLD)).child(
+                h_flex().flex_wrap().gap(px(6.)).children(participants.iter().enumerate().map(
+                    |(index, user)| {
+                        let login = SharedString::from(user.login.clone());
+                        div()
+                            .id(("participant", index))
+                            .child(avatar(user, 24.))
+                            .tooltip(move |window, cx| Tooltip::new(login.clone()).build(window, cx))
+                    },
+                )),
+            ))
         })
 }
 
-fn has_facts(details: &Details) -> bool {
-    !details.checks.is_empty()
-        || !details.issue.labels.is_empty()
-        || !details.issue.assignees.is_empty()
-        || !reviewers(details).is_empty()
+/// Everybody who wrote something, the author first.
+fn participants(details: &Details) -> Vec<User> {
+    let spoke = details
+        .events
+        .iter()
+        .filter(|event| match event.kind.as_str() {
+            "comment" | "code" => true,
+            // A review nobody has sent yet is not out in the open.
+            "review" => !details
+                .reviews
+                .iter()
+                .any(|review| review.id == event.review_id && review.state == "PENDING"),
+            _ => false,
+        })
+        .map(|event| &event.user);
+    let mut people: Vec<User> = Vec::new();
+    for user in std::iter::once(&details.issue.user).chain(spoke) {
+        if !user.login.is_empty() && !people.iter().any(|other| other.login == user.login) {
+            people.push(user.clone());
+        }
+    }
+    people
 }
 
 /// The newest verdict of everybody, then who was asked and has not answered yet.
-fn reviewers(details: &Details) -> Vec<(String, Option<&str>)> {
-    let mut people: Vec<(String, Option<&str>)> = Vec::new();
+fn reviewers(details: &Details) -> Vec<(User, Option<&str>)> {
+    let mut people: Vec<(User, Option<&str>)> = Vec::new();
     let author = &details.issue.user.login;
     for review in details.reviews.iter().filter(|review| !review.dismissed && review.user.login != *author) {
         let state = review.state.as_str();
-        if !matches!(state, "APPROVED" | "REQUEST_CHANGES" | "COMMENT") {
-            continue;
-        }
-        match people.iter_mut().find(|(login, _)| *login == review.user.login) {
+        // Somebody who was asked, or asked again, has not answered yet.
+        let verdict = match state {
+            "APPROVED" | "REQUEST_CHANGES" | "COMMENT" => Some(state),
+            "REQUEST_REVIEW" => None,
+            _ => continue,
+        };
+        match people.iter_mut().find(|(user, _)| user.login == review.user.login) {
             // A later remark does not take back an approval.
-            Some((_, old)) if state != "COMMENT" => *old = Some(state),
+            Some((_, old)) if state != "COMMENT" => *old = verdict,
             Some(_) => {}
-            None => people.push((review.user.login.clone(), Some(state))),
+            None => people.push((review.user.clone(), verdict)),
         }
     }
     let requested = details.pull.iter().flat_map(|pull| &pull.requested_reviewers);
     for user in requested {
-        if !people.iter().any(|(login, _)| *login == user.login) {
-            people.push((user.login.clone(), None));
+        // The server also lists people here who have answered.
+        if !people.iter().any(|(other, _)| other.login == user.login) {
+            people.push((user.clone(), None));
         }
     }
     people
@@ -1882,9 +1937,45 @@ fn describe(event: &Event, details: &Details) -> Option<(RowKind, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::differing;
+    use super::{differing, reviewers};
+    use crate::api::Details;
 
     /// Every small old and new list: replacing the reported range must give the new one.
+    #[test]
+    fn a_review_that_was_asked_for_again_is_open() {
+        let user = |login: &str| serde_json::json!({ "login": login });
+        let review = |id: i64, login: &str, state: &str| {
+            serde_json::from_value(serde_json::json!({ "id": id, "user": user(login), "state": state }))
+                .unwrap()
+        };
+        let time = "2026-12-28T00:00:00Z";
+        let details = Details {
+            issue: serde_json::from_value(serde_json::json!({
+                "number": 1, "user": user("me"), "created_at": time, "updated_at": time,
+            }))
+            .unwrap(),
+            // As Forgejo sends it: mika has approved and is listed all the same.
+            pull: serde_json::from_value(serde_json::json!({
+                "requested_reviewers": [user("mika"), user("ada"), user("new")],
+            }))
+            .unwrap(),
+            repo: Default::default(),
+            events: Vec::new(),
+            reviews: vec![
+                review(1, "ada", "REQUEST_CHANGES"),
+                review(2, "mika", "APPROVED"),
+                review(3, "mika", "COMMENT"),
+                review(6, "ada", "REQUEST_REVIEW"),
+            ],
+            review_comments: Vec::new(),
+            checks: Vec::new(),
+        };
+        let states: Vec<(String, Option<&str>)> =
+            reviewers(&details).into_iter().map(|(user, state)| (user.login, state)).collect();
+        let expected = [("ada", None), ("mika", Some("APPROVED")), ("new", None)];
+        assert_eq!(states, expected.map(|(login, state)| (login.to_owned(), state)));
+    }
+
     #[test]
     fn the_differing_range_turns_old_into_new() {
         let mut lists: Vec<Vec<u8>> = vec![Vec::new()];

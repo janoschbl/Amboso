@@ -1,12 +1,12 @@
 //! The window: title bar, rail, list, tabs, and the polling that feeds them.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
-use futures::channel::mpsc::{UnboundedSender, unbounded};
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
@@ -23,13 +23,14 @@ use super::{
     numbered, subject_icon, subject_menu,
 };
 use crate::api::{
-    Client, ImageHttp, Issue, Kind, Notification, Preview, Repo, SignedOut, Spot, Subject, Talks, User,
-    Waiting,
+    Client, ImageHttp, Issue, Kind, Message, Notification, Preview, Repo, SignedOut, Spot, Subject, Talks,
+    User, Waiting,
 };
 use crate::i18n::{ago, t};
+use crate::instance::{self, Errand};
 use crate::store::{self, Settings};
 use crate::theme::{self, c, p};
-use crate::{notify, notify::Announcement, notify::Click, t3};
+use crate::{notify, notify::Announcement, t3};
 
 actions!(
     amboso,
@@ -129,10 +130,26 @@ struct Tab {
     _events: Option<Subscription>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Group {
+    Waiting,
+    News,
+}
+
+impl Group {
+    fn title(self) -> &'static str {
+        match self {
+            Group::Waiting => t("Wartet auf deine Antwort", "Waiting for your answer"),
+            Group::News => t("Benachrichtigungen", "Notifications"),
+        }
+    }
+}
+
 /// A row of the inbox.
 #[derive(Clone, PartialEq)]
 enum Entry {
-    Title(&'static str),
+    /// The head of a group, with how many are in it.
+    Title(Group, usize),
     /// Index into `waiting`, and whether there is an unread notification for it.
     Waiting(usize, bool),
     /// Index into the notifications.
@@ -166,11 +183,11 @@ pub struct Shell {
     /// Open pull requests in which somebody else had the last word.
     waiting: Vec<Waiting>,
     talks: Arc<Talks>,
-    show_read: bool,
     inbox_list: ListState,
     inbox_entries: RefCell<Vec<Entry>>,
     /// What the list was measured with: every row with everything that decides its height.
     inbox_rows: RefCell<Vec<String>>,
+    /// The newest notifications, the read ones among them. `None` until they are there.
     read: Option<Vec<Notification>>,
     pulls: Option<Groups>,
     issues: Option<Groups>,
@@ -181,7 +198,9 @@ pub struct Shell {
     closed: Vec<Subject>,
     tab_scroll: ScrollHandle,
     palette: Option<Palette>,
-    clicked: UnboundedSender<Click>,
+    clicked: UnboundedSender<Errand>,
+    /// Asked for before the sign-in was through.
+    errand: Option<Errand>,
     /// One line at the bottom of the window, and whether it is an error.
     notice: Option<(SharedString, bool)>,
     notice_end: Option<Task<()>>,
@@ -198,15 +217,24 @@ pub struct Shell {
 }
 
 impl Shell {
-    pub fn new(images: Arc<ImageHttp>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        images: Arc<ImageHttp>,
+        (clicked, mut errands): (UnboundedSender<Errand>, UnboundedReceiver<Errand>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let settings = Settings::load();
         theme::apply(!settings.light, cx);
-        let (clicked, mut clicks) = unbounded();
         cx.spawn_in(window, async move |this, cx| {
-            while let Some(click) = clicks.next().await {
+            // The first one is how this app was started. Its window is new and in front already.
+            let mut first = true;
+            while let Some(errand) = errands.next().await {
+                let started = std::mem::take(&mut first);
                 let _ = this.update_in(cx, |this, window, cx| {
-                    raise(window, cx);
-                    this.open_click(click, window, cx);
+                    if !started {
+                        raise(window, cx);
+                    }
+                    this.run_errand(errand, window, cx);
                 });
             }
         })
@@ -220,7 +248,6 @@ impl Shell {
             previews: HashMap::new(),
             waiting: Vec::new(),
             talks: Arc::default(),
-            show_read: false,
             inbox_list: ListState::new(0, ListAlignment::Top, px(400.)),
             inbox_entries: RefCell::default(),
             inbox_rows: RefCell::default(),
@@ -235,6 +262,7 @@ impl Shell {
             tab_scroll: ScrollHandle::new(),
             palette: None,
             clicked,
+            errand: None,
             notice: None,
             notice_end: None,
             handing_over: Vec::new(),
@@ -343,10 +371,13 @@ impl Shell {
             .collect();
         self.active = None;
         if let Some(index) = self.settings.active_tab.filter(|index| *index < self.tabs.len()) {
-            self.activate(index, Jump::Top, window, cx);
+            self.activate(index, Jump::Default, window, cx);
         }
         self.focus.focus(window, cx);
         self.save();
+        if let Some(errand) = self.errand.take() {
+            self.run_errand(errand, window, cx);
+        }
         self.load_lists(cx);
         self.live = Some(cx.spawn(async move |this, cx| {
             for look in 1_usize.. {
@@ -362,14 +393,11 @@ impl Shell {
                 if round > 0 && round.is_multiple_of(POLLS_PER_LIST) {
                     let _ = this.update(cx, |this, cx| this.load_lists(cx));
                 }
-                let Ok(Some(job)) = this.update(cx, |this, cx| {
-                    let client = this.session.as_ref()?.client.clone();
-                    Some(cx.background_executor().spawn(async move { client.notifications(false) }))
-                }) else {
+                let Ok(Some(job)) = this.update(cx, |this, cx| this.fetch_notifications(cx)) else {
                     return;
                 };
-                let result = job.await;
-                if this.update_in(cx, |this, window, cx| this.polled(result, window, cx)).is_err() {
+                let (result, recent) = job.await;
+                if this.update_in(cx, |this, window, cx| this.polled(result, recent, window, cx)).is_err() {
                     return;
                 }
                 cx.background_executor().timer(POLL).await;
@@ -430,9 +458,30 @@ impl Shell {
         cx.notify();
     }
 
+    /// The unread ones, and the newest of all kinds when the inbox shows the read ones too.
+    fn fetch_notifications(&self, cx: &mut Context<Self>) -> Option<Task<Fetched>> {
+        let client = self.session.as_ref()?.client.clone();
+        let read_too = !self.settings.unread_only;
+        Some(cx.background_executor().spawn(async move {
+            let unread = client.notifications(false);
+            let recent = read_too.then(|| client.notifications(true).ok()).flatten();
+            (unread, recent)
+        }))
+    }
+
+    fn poll_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(job) = self.fetch_notifications(cx) else { return };
+        cx.spawn_in(window, async move |this, cx| {
+            let (result, recent) = job.await;
+            let _ = this.update_in(cx, |this, window, cx| this.polled(result, recent, window, cx));
+        })
+        .detach();
+    }
+
     fn polled(
         &mut self,
         result: anyhow::Result<Vec<Notification>>,
+        recent: Option<Vec<Notification>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -456,6 +505,9 @@ impl Shell {
             self.settings.save();
         }
         self.notifications = list;
+        if let Some(recent) = recent {
+            self.read = Some(merged(&self.notifications, recent));
+        }
         self.fill_previews();
 
         // Somebody looking at the page already sees the news. Everybody else gets told.
@@ -498,11 +550,12 @@ impl Shell {
         let Some(session) = &self.session else { return };
         let (client, me) = (session.client.clone(), session.me.login.clone());
         let mut wanted = announce.clone();
+        let mut taken: HashSet<i64> = announce.iter().map(|item| item.id).collect();
         wanted.extend(
             self.notifications
                 .iter()
                 .chain(self.read.iter().flatten())
-                .filter(|item| item.preview.is_none() && !announce.iter().any(|other| other.id == item.id))
+                .filter(|item| item.preview.is_none() && taken.insert(item.id))
                 .take(30)
                 .cloned(),
         );
@@ -516,6 +569,7 @@ impl Shell {
                 .collect::<Vec<_>>()
         });
         let clicked = self.clicked.clone();
+        let base = session.client.base.clone();
         cx.spawn_in(window, async move |this, cx| {
             let previews = job.await;
             let _ = this.update_in(cx, |this, _, cx| {
@@ -523,7 +577,7 @@ impl Shell {
                 this.fill_previews();
                 for item in announce.iter().take(5) {
                     notify::show(
-                        announcement(item, this.previews.get(&(item.id, item.stamp()))),
+                        announcement(&base, item, this.previews.get(&(item.id, item.stamp()))),
                         clicked.clone(),
                     );
                 }
@@ -533,7 +587,7 @@ impl Shell {
                         announce.len() - 5,
                         t("weitere neue Benachrichtigungen", "more new notifications")
                     );
-                    let click = Click { id: 0, place: None };
+                    let click = Errand { link: instance::INBOX.into(), notification: 0 };
                     notify::show(Announcement { click, title, body: String::new() }, clicked.clone());
                 }
                 cx.notify();
@@ -545,7 +599,6 @@ impl Shell {
     fn load_lists(&mut self, cx: &mut Context<Self>) {
         let Some(session) = &self.session else { return };
         let (client, me, talks) = (session.client.clone(), session.me.login.clone(), self.talks.clone());
-        let show_read = self.show_read;
         let job = cx.background_executor().spawn(async move {
             std::thread::scope(|scope| {
                 let search = |filter: &'static str| {
@@ -557,7 +610,6 @@ impl Shell {
                     (t("Von dir", "By you"), search("created")),
                     (t("Du wurdest erwähnt", "You were mentioned"), search("mentioned")),
                 ];
-                let read = show_read.then(|| scope.spawn(|| client.notifications(true)));
                 let repos = client.repos().ok();
                 let pulls = client.pulls(&me, repos.as_deref().unwrap_or_default(), &talks).ok();
                 // `None` keeps what is on screen when a request fails.
@@ -565,12 +617,12 @@ impl Shell {
                     .into_iter()
                     .map(|(title, job)| Some((title, job.join().ok()?.ok()?)))
                     .collect::<Option<Groups>>();
-                (pulls, issues, repos, read.and_then(|job| job.join().ok()?.ok()))
+                (pulls, issues, repos)
             })
         });
         self.lists_loading = true;
         self.lists = Some(cx.spawn(async move |this, cx| {
-            let (pulls, issues, repos, read) = job.await;
+            let (pulls, issues, repos) = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.lists_loading = false;
                 // Without the repositories the list of open conversations would have holes.
@@ -585,24 +637,37 @@ impl Shell {
                 }
                 this.issues = issues.or(this.issues.take());
                 this.repos = repos.or(this.repos.take());
-                this.read = read.or(this.read.take());
                 this.fill_previews();
                 cx.notify();
             });
         }));
     }
 
-    fn open_click(&mut self, click: Click, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.is_none() {
+    /// What a click on a notification or a second start of the app asked for.
+    fn run_errand(&mut self, errand: Errand, window: &mut Window, cx: &mut Context<Self>) {
+        if errand.link.is_empty() {
             return;
         }
-        match click.place {
+        if self.session.is_none() {
+            self.errand = Some(errand);
+            return;
+        }
+        if errand.link == instance::INBOX {
+            self.section = Section::Inbox;
+            cx.notify();
+            return;
+        }
+        let target = self.session.as_ref().and_then(|session| session.client.parse_link(&errand.link));
+        match target {
             // To the message the notification was about, even if there are newer ones by now.
-            Some((subject, event)) => {
-                self.open(subject, event.map_or(Jump::News, Jump::Comment), window, cx);
-                self.mark_read(click.id, window, cx);
+            Some((mut subject, comment)) => {
+                subject.title = subject.path();
+                self.open(subject, comment.map_or(Jump::News, Jump::Comment), window, cx);
             }
-            None => self.open_notification(click.id, window, cx),
+            None => self.open_link(&errand.link, window, cx),
+        }
+        if errand.notification != 0 {
+            self.mark_read(errand.notification, window, cx);
         }
     }
 
@@ -658,18 +723,13 @@ impl Shell {
         // Only what is on screen: something newer must not disappear unseen.
         let Some(until) = self.notifications.iter().map(|item| item.updated_at).max() else { return };
         let client = session.client.clone();
-        let job = cx.background_executor().spawn(async move {
-            client.mark_all_read(until)?;
-            client.notifications(false)
-        });
+        let job = cx.background_executor().spawn(async move { client.mark_all_read(until) });
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(list) => {
-                    this.notifications = list;
-                    this.fill_previews();
+                Ok(()) => {
+                    this.poll_now(window, cx);
                     this.load_lists(cx);
-                    cx.notify();
                 }
                 Err(error) => this.failed(&error, window, cx),
             });
@@ -707,13 +767,13 @@ impl Shell {
             self.notifications.iter().filter(|item| item.unread).find(same).cloned()
         });
         if let Some(item) = news {
-            if jump == Jump::Top {
+            if jump == Jump::Default {
                 jump = Jump::News;
             }
             self.mark_read(item.id, window, cx);
         }
         let (Some(session), Some(tab)) = (&self.session, self.tabs.get_mut(index)) else { return };
-        if let (Some(Page::Issue(view)), true) = (&tab.page, jump != Jump::Top) {
+        if let (Some(Page::Issue(view)), true) = (&tab.page, jump != Jump::Default) {
             view.update(cx, |view, cx| view.jump_to(jump, cx));
         } else if let Some(Page::Issue(view)) = &tab.page {
             // It may have been a while since this tab was looked at.
@@ -775,7 +835,7 @@ impl Shell {
             other => other,
         };
         match self.active {
-            Some(active) => self.activate(active, Jump::Top, window, cx),
+            Some(active) => self.activate(active, Jump::Default, window, cx),
             None => {
                 self.focus.focus(window, cx);
                 self.save();
@@ -787,7 +847,7 @@ impl Shell {
     fn step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(active) = self.active {
             let next = (active as isize + by).rem_euclid(self.tabs.len() as isize);
-            self.activate(next as usize, Jump::Top, window, cx);
+            self.activate(next as usize, Jump::Default, window, cx);
         }
     }
 
@@ -796,7 +856,7 @@ impl Shell {
         match target {
             Some((mut subject, comment)) => {
                 subject.title = subject.path();
-                self.open(subject, comment.map_or(Jump::Top, Jump::Comment), window, cx);
+                self.open(subject, comment.map_or(Jump::Default, Jump::Comment), window, cx);
             }
             // Comments are written by other people: hand over web and mail links, nothing else.
             None if ["https://", "http://", "mailto:"].iter().any(|scheme| url.starts_with(scheme)) => {
@@ -933,7 +993,7 @@ impl Shell {
         if let Some(OpenLink(url)) = any.downcast_ref() {
             self.open_link(url, window, cx);
         } else if let Some(OpenSubject(subject)) = any.downcast_ref() {
-            self.open(subject.clone(), Jump::Top, window, cx);
+            self.open(subject.clone(), Jump::Default, window, cx);
         } else if let Some(AskT3(spot)) = any.downcast_ref() {
             self.hand_over(spot.clone(), false, window, cx);
         } else if let Some(RunT3(spot)) = any.downcast_ref() {
@@ -955,7 +1015,7 @@ impl Shell {
                 cx.open_url(&url);
             }
         } else if let Some(GoToTab(index)) = any.downcast_ref() {
-            self.activate(*index, Jump::Top, window, cx);
+            self.activate(*index, Jump::Default, window, cx);
         } else if any.is::<TogglePalette>() {
             self.toggle_palette(window, cx);
         } else if any.is::<PaletteUp>() {
@@ -968,7 +1028,7 @@ impl Shell {
             }
         } else if any.is::<ReopenTab>() {
             if let Some(subject) = self.closed.pop() {
-                self.open(subject, Jump::Top, window, cx);
+                self.open(subject, Jump::Default, window, cx);
             }
         } else if any.is::<NextTab>() {
             self.step(1, window, cx);
@@ -1002,6 +1062,9 @@ impl Shell {
                 light: self.settings.light,
                 side_width: self.settings.side_width,
                 folders: self.settings.folders.clone(),
+                unread_only: self.settings.unread_only,
+                fold_waiting: self.settings.fold_waiting,
+                fold_news: self.settings.fold_news,
                 ..Settings::default()
             };
             self.settings.save();
@@ -1018,14 +1081,7 @@ impl Shell {
         }
         self.load_lists(cx);
         self.turn(cx);
-        let Some(session) = &self.session else { return };
-        let client = session.client.clone();
-        let job = cx.background_executor().spawn(async move { client.notifications(false) });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = job.await;
-            let _ = this.update_in(cx, |this, window, cx| this.polled(result, window, cx));
-        })
-        .detach();
+        self.poll_now(window, cx);
     }
 
     fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1073,7 +1129,7 @@ impl Shell {
 
     fn pick(&mut self, subject: Subject, window: &mut Window, cx: &mut Context<Self>) {
         let comment = self.pasted_link(cx).and_then(|(_, comment)| comment);
-        self.open(subject, comment.map_or(Jump::Top, Jump::Comment), window, cx);
+        self.open(subject, comment.map_or(Jump::Default, Jump::Comment), window, cx);
     }
 
     fn palette_step(&mut self, by: isize, cx: &mut Context<Self>) {
@@ -1213,7 +1269,7 @@ impl Shell {
             .entries(&self.notifications)
             .iter()
             .filter(|entry| match entry {
-                Entry::Title(_) => false,
+                Entry::Title(..) => false,
                 Entry::Waiting(..) => true,
                 Entry::News(index) => self.notifications[*index].unread,
             })
@@ -1382,7 +1438,7 @@ impl Shell {
                             .child(title),
                     )
                     .when(self.section == Section::Inbox, |this| {
-                        let show_read = self.show_read;
+                        let show_read = !self.settings.unread_only;
                         this.child(
                             icon_button(
                                 "show-read",
@@ -1394,10 +1450,11 @@ impl Shell {
                                 },
                             )
                             .when(show_read, |this| this.bg(c(p().raised)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_read = !this.show_read;
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.settings.unread_only = !this.settings.unread_only;
+                                this.save();
                                 this.read = None;
-                                this.load_lists(cx);
+                                this.poll_now(window, cx);
                                 cx.notify();
                             })),
                         )
@@ -1445,9 +1502,19 @@ impl Shell {
             })
     }
 
-    /// `None` while the read ones are still on their way.
-    fn inbox_items(&self) -> Option<&[Notification]> {
-        if self.show_read { self.read.as_deref() } else { Some(&self.notifications) }
+    /// The unread ones alone until the read ones are there.
+    fn inbox_items(&self) -> &[Notification] {
+        match &self.read {
+            Some(read) if !self.settings.unread_only => read,
+            _ => &self.notifications,
+        }
+    }
+
+    fn folded(&mut self, group: Group) -> &mut bool {
+        match group {
+            Group::Waiting => &mut self.settings.fold_waiting,
+            Group::News => &mut self.settings.fold_news,
+        }
     }
 
     /// Who waits for you comes first, then the rest of the news. Nothing is listed twice.
@@ -1470,30 +1537,31 @@ impl Shell {
         let news: Vec<Entry> =
             (0..items.len()).filter(|index| !covered.contains(index)).map(Entry::News).collect();
         let mut entries = Vec::new();
-        if !waiting.is_empty() {
-            entries.push(Entry::Title(t("Wartet auf deine Antwort", "Waiting for your answer")));
-            entries.append(&mut waiting);
-            if !news.is_empty() {
-                entries.push(Entry::Title(t("Benachrichtigungen", "Notifications")));
+        for (group, mut rows) in [(Group::Waiting, waiting), (Group::News, news)] {
+            if !rows.is_empty() {
+                entries.push(Entry::Title(group, rows.len()));
+                entries.append(&mut rows);
             }
         }
-        entries.extend(news);
         entries
     }
 
     /// Only the visible rows are built. Somebody back from a holiday has hundreds.
     fn inbox(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(items) = self.inbox_items() else {
-            return empty(t("Lädt…", "Loading…")).into_any_element();
-        };
-        let entries = self.entries(items);
+        let items = self.inbox_items();
+        let mut entries = self.entries(items);
+        entries.retain(|entry| match entry {
+            Entry::Title(..) => true,
+            Entry::Waiting(..) => !self.settings.fold_waiting,
+            Entry::News(_) => !self.settings.fold_news,
+        });
         if entries.is_empty() {
             return empty(t("Nichts Neues.", "Nothing new.")).into_any_element();
         }
         let rows: Vec<String> = entries
             .iter()
             .map(|entry| match entry {
-                Entry::Title(title) => (*title).to_owned(),
+                Entry::Title(group, count) => format!("{} {count}", group.title()),
                 Entry::Waiting(index, unread) => {
                     let item = &self.waiting[*index];
                     let subject = item.issue.subject("");
@@ -1518,16 +1586,42 @@ impl Shell {
     fn inbox_row(&mut self, index: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let entry = self.inbox_entries.borrow().get(index).cloned();
         match entry {
-            Some(Entry::Title(title)) => meta(title)
-                .px(px(10.))
-                .pt(px(if index == 0 { 0. } else { 18. }))
-                .pb(px(6.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .into_any_element(),
+            Some(Entry::Title(group, count)) => self.group_head(index, group, count, cx),
             Some(Entry::Waiting(index, unread)) => self.waiting_row(index, unread, cx),
             Some(Entry::News(index)) => self.news_row(index, cx),
             None => div().into_any_element(),
         }
+    }
+
+    /// Click to fold the group away, and again to get it back.
+    fn group_head(&mut self, index: usize, group: Group, count: usize, cx: &mut Context<Self>) -> AnyElement {
+        let folded = *self.folded(group);
+        div()
+            .pt(px(if index == 0 { 0. } else { 12. }))
+            .pb(px(2.))
+            .child(
+                h_flex()
+                    .id(("group", group as usize))
+                    .w_full()
+                    .gap(px(6.))
+                    .px(px(6.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(c(p().row_hover)))
+                    .child(icon(if folded { "chevron-right" } else { "chevron-down" }).size(px(12.)))
+                    .child(
+                        meta(group.title()).flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(meta(count.to_string()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let folded = this.folded(group);
+                        *folded = !*folded;
+                        this.save();
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
     }
 
     fn is_active(&self, subject: &Subject) -> bool {
@@ -1546,7 +1640,7 @@ impl Shell {
             (user, word.text.clone(), word.mention)
         });
         let note = item.review.then(|| t("Dein Review ist gefragt", "Your review is requested"));
-        let jump = last.map_or(Jump::Top, |word| Jump::Comment(word.id));
+        let jump = last.map_or(Jump::Default, |word| Jump::Comment(word.id));
         let (target, aside, menu) = (subject.clone(), subject.clone(), subject.clone());
         inbox_card(
             ("waiting", index),
@@ -1574,7 +1668,7 @@ impl Shell {
     }
 
     fn news_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
-        let Some(item) = self.inbox_items().and_then(|items| items.get(index)) else {
+        let Some(item) = self.inbox_items().get(index) else {
             return div().into_any_element();
         };
         let id = item.id;
@@ -1721,7 +1815,9 @@ impl Shell {
                             })),
                     )
                     .on_click(
-                        cx.listener(move |this, _, window, cx| this.activate(index, Jump::Top, window, cx)),
+                        cx.listener(move |this, _, window, cx| {
+                            this.activate(index, Jump::Default, window, cx)
+                        }),
                     )
                     .on_mouse_down(
                         MouseButton::Middle,
@@ -1739,7 +1835,7 @@ impl Shell {
                                 let keep = shell.tabs.remove(index);
                                 shell.closed.extend(shell.tabs.drain(..).map(|tab| tab.subject));
                                 shell.tabs.push(keep);
-                                shell.activate(0, Jump::Top, window, cx);
+                                shell.activate(0, Jump::Default, window, cx);
                             }))
                             .separator()
                             .map(|menu| subject_menu(menu, &menu_subject))
@@ -1902,7 +1998,19 @@ fn repo_subject(repo: &Repo) -> Subject {
     Subject { repo: repo.full_name.clone(), title: repo.full_name.clone(), ..Subject::default() }
 }
 
-fn announcement(item: &Notification, preview: Option<&Preview>) -> Announcement {
+type Fetched = (anyhow::Result<Vec<Notification>>, Option<Vec<Notification>>);
+
+/// All unread ones, and the read ones among the newest, newest first. `recent` may be a moment
+/// older or newer than `unread`, so what it calls unread does not count.
+fn merged(unread: &[Notification], recent: Vec<Notification>) -> Vec<Notification> {
+    let known: HashSet<i64> = unread.iter().map(|item| item.id).collect();
+    let mut all = unread.to_vec();
+    all.extend(recent.into_iter().filter(|item| !item.unread && !known.contains(&item.id)));
+    all.sort_by_key(|item| std::cmp::Reverse(item.updated_at));
+    all
+}
+
+fn announcement(base: &str, item: &Notification, preview: Option<&Preview>) -> Announcement {
     let what = match item.subject.state.as_str() {
         _ if preview.is_some_and(|preview| preview.mention) => t("Erwähnt dich", "Mentions you"),
         "merged" => t("Gemergt", "Merged"),
@@ -1919,8 +2027,17 @@ fn announcement(item: &Notification, preview: Option<&Preview>) -> Announcement 
         let short: String = preview.text.chars().take(140).collect();
         body.push_str(&format!("\n{}: {short}", preview.user.login));
     }
-    let event = preview.and_then(|preview| preview.event);
-    let click = Click { id: item.id, place: target.map(|target| (target, event)) };
+    let link = match target {
+        Some(subject) => {
+            let event = preview.and_then(|preview| preview.event);
+            let message = event.map(|id| Message { id, ..Message::default() });
+            format!("{base}/{}", Spot { subject, message }.path())
+        }
+        // Commits and notices about repositories are web pages.
+        None if item.subject.html_url.is_empty() => format!("{base}/{}", item.repository.full_name),
+        None => item.subject.html_url.clone(),
+    };
+    let click = Errand { link, notification: item.id };
     Announcement { click, title: format!("{what}: {place}"), body }
 }
 
@@ -2076,5 +2193,47 @@ impl Render for Shell {
                         })),
                 )
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Notification, Preview, announcement, merged};
+    use crate::api::{Client, Kind, Tokens, User};
+
+    fn item(id: i64, minute: u32, unread: bool, kind: &str) -> Notification {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "unread": unread, "updated_at": format!("2026-12-27T20:{minute:02}:00Z"),
+            "repository": { "full_name": "o/r" },
+            "subject": { "type": kind, "title": "T", "url": format!("https://x/api/v1/repos/o/r/issues/{id}") },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_notification_link_leads_back_to_its_message() {
+        for base in ["https://x.org", "https://x.org/git"] {
+            let tokens = Tokens { access: "x".into(), refresh: String::new(), expires: None };
+            let client = Client::new(base.into(), base.into(), tokens);
+            for (kind, expected) in [("Pull", Kind::Pull), ("Issue", Kind::Issue)] {
+                for event in [None, Some(77)] {
+                    let user = User::default();
+                    let preview = Preview { user, text: String::new(), event, mention: false };
+                    let click = announcement(base, &item(3, 1, true, kind), Some(&preview)).click;
+                    let (subject, comment) = client.parse_link(&click.link).unwrap();
+                    assert_eq!((subject.repo.as_str(), subject.number, subject.kind), ("o/r", 3, expected));
+                    assert_eq!((comment, click.notification), (event, 3));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn read_and_unread_are_listed_once_and_newest_first() {
+        let unread = [item(1, 30, true, "Pull"), item(2, 10, true, "Pull")];
+        // 2 was answered since, 4 was read elsewhere after the unread ones came.
+        let recent = vec![item(3, 20, false, "Pull"), item(2, 10, false, "Pull"), item(4, 40, true, "Pull")];
+        let ids: Vec<(i64, bool)> = merged(&unread, recent).iter().map(|i| (i.id, i.unread)).collect();
+        assert_eq!(ids, [(1, true), (3, false), (2, true)]);
     }
 }

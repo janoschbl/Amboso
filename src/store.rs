@@ -22,11 +22,16 @@ pub struct Settings {
     /// Pull requests put aside in the inbox, by path, until somebody says something newer.
     pub hidden: HashMap<String, i64>,
     pub side_width: Option<f32>,
+    /// The inbox shows what was read too, unless this is set.
+    pub unread_only: bool,
+    /// The groups of the inbox that are folded up.
+    pub fold_waiting: bool,
+    pub fold_news: bool,
     /// Local clones for T3 Code that were picked by hand, by repository.
     pub folders: HashMap<String, PathBuf>,
 }
 
-fn config_dir() -> PathBuf {
+pub fn config_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("AMBOSO_CONFIG_DIR") {
         return dir.into();
     }
