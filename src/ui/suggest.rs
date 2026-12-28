@@ -5,7 +5,10 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    InputEvent, InputGroup, InputGroupAddon, InputGroupAddonAlignment, InputGroupButton, Textarea,
+    TextareaState,
+};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -44,6 +47,58 @@ impl Item {
         }
     }
 }
+
+pub enum AttachmentEvent {
+    Pick,
+    Paste(Vec<PendingImage>),
+}
+
+#[derive(Clone, PartialEq)]
+pub enum PendingImage {
+    File(std::path::PathBuf),
+    Clipboard { name: String, image: Arc<Image> },
+}
+
+impl PendingImage {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::File(path) => path.file_name().and_then(|n| n.to_str()).unwrap_or_default(),
+            Self::Clipboard { name, .. } => name,
+        }
+    }
+
+    pub fn from_clipboard(item: &ClipboardItem) -> Vec<Self> {
+        let mut images = Vec::new();
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::Image(image) => {
+                    let name = format!("image-{:08x}.{}", image.id as u32, image.format.extension());
+                    if crate::markdown::image_name(&name) && !image.bytes.is_empty() {
+                        images.push(Self::Clipboard { name, image: Arc::new(image.clone()) });
+                    }
+                }
+                ClipboardEntry::ExternalPaths(paths) => {
+                    images.extend(
+                        paths
+                            .paths()
+                            .iter()
+                            .filter(|path| {
+                                path.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(crate::markdown::image_name)
+                            })
+                            .cloned()
+                            .map(Self::File),
+                    );
+                }
+                _ => {}
+            }
+        }
+        images
+    }
+}
+
+impl EventEmitter<AttachmentEvent> for Composer {}
 
 pub struct Composer {
     client: Arc<Client>,
@@ -293,7 +348,31 @@ impl Render for Composer {
                         cx.notify();
                     }))
             })
-            .child(Textarea::new(&self.input))
+            .child(if self.above {
+                let composer = cx.weak_entity();
+                let attach = crate::i18n::t("Bild anhängen", "Attach image");
+                InputGroup::new("comment-input")
+                    // Override the group’s four-rem minimum so auto-grow starts at one line.
+                    .input(Textarea::new(&self.input).min_h_0().on_paste(move |item, _, cx| {
+                        let images = PendingImage::from_clipboard(item);
+                        if images.is_empty() {
+                            return false;
+                        }
+                        composer.update(cx, |_, cx| cx.emit(AttachmentEvent::Paste(images))).is_ok()
+                    }))
+                    .addon(
+                        InputGroupAddon::new("attach").align(InputGroupAddonAlignment::InlineStart).child(
+                            InputGroupButton::new("images")
+                                .icon(super::menu_icon("plus"))
+                                .accessibility_label(attach)
+                                .tooltip(attach)
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(AttachmentEvent::Pick))),
+                        ),
+                    )
+                    .into_any_element()
+            } else {
+                Textarea::new(&self.input).into_any_element()
+            })
             .when(open, |this| this.child(deferred(self.list(items, cx)).with_priority(1)))
     }
 }
@@ -410,6 +489,56 @@ fn named_if(query: &Query, named: impl Iterator<Item = Item>) -> impl Iterator<I
 mod tests {
     use super::{Item, Query, matching, word_start};
     use crate::api::{Kind, Subject, User};
+
+    #[gpui_kit::test]
+    fn paste_image_then_text(cx: &mut gpui_kit::TestAppContext) {
+        use super::{AttachmentEvent, Composer, PendingImage, TextareaState};
+        use crate::api::{Client, Tokens};
+        use gpui_kit::{AppContext, ClipboardItem, Image, ImageFormat};
+        use std::sync::{Arc, Mutex};
+
+        cx.update(gpui_kit::init);
+        let (field, cx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 12));
+            input.update(cx, |input, cx| input.focus(window, cx));
+            let client = Client::new(
+                "https://g".into(),
+                "https://g".into(),
+                Tokens { access: "x".into(), refresh: String::new(), expires: None },
+            );
+            Composer::new(Arc::new(client), "o/r".into(), "me".into(), input, true, cx)
+        });
+        let pasted = Arc::new(Mutex::new(Vec::new()));
+        let received = pasted.clone();
+        let image = Image::from_bytes(ImageFormat::Png, include_bytes!("../../assets/app.png").to_vec());
+        cx.update(|window, cx| {
+            cx.subscribe(&field, move |_, event: &AttachmentEvent, _| {
+                if let AttachmentEvent::Paste(images) = event {
+                    received.lock().unwrap().extend(images.clone());
+                }
+            })
+            .detach();
+            use gpui_kit::test::TestWindowExt;
+            window.render_frame(cx);
+            let frame = window.find("comment-input").bounds();
+            let plus = window.find("attach").bounds();
+            let editor = window.find(("input", field.read(cx).input.entity_id())).bounds();
+            assert!(frame.size.height <= gpui_kit::px(44.), "{frame:?}");
+            assert!((plus.center().y - editor.center().y).abs() <= gpui_kit::px(1.), "{plus:?} {editor:?}");
+            cx.write_to_clipboard(ClipboardItem::new_image(&image));
+        });
+        let paste = if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" };
+        cx.simulate_keystrokes(paste);
+        cx.run_until_parked();
+        assert!(
+            matches!(pasted.lock().unwrap().as_slice(),[PendingImage::Clipboard{name,image: pasted}] if name.ends_with(".png") && pasted.bytes==image.bytes)
+        );
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("hello".into())));
+        cx.simulate_keystrokes(paste);
+        cx.run_until_parked();
+        assert_eq!(field.read_with(cx, |field, cx| field.input.read(cx).value().to_string()), "hello");
+        assert_eq!(pasted.lock().unwrap().len(), 1);
+    }
 
     #[test]
     fn words_are_found() {

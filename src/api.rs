@@ -630,15 +630,24 @@ impl Client {
     }
 
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Vec<u8>> {
+        self.request(method, path, "application/json", body.map(serde_json::to_vec).transpose()?)
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        content_type: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
         let url = format!("{}/api/v1{path}", self.base);
-        let body = body.map(serde_json::to_vec).transpose()?;
         let mut rejected = None;
         loop {
             let token = self.access_token(rejected.as_deref())?;
             let reply = send(
                 method,
                 &url,
-                &[("Authorization", &format!("Bearer {token}")), ("Content-Type", "application/json")],
+                &[("Authorization", &format!("Bearer {token}")), ("Content-Type", content_type)],
                 body.clone(),
             )?;
             if reply.status == 401 {
@@ -953,7 +962,62 @@ impl Client {
         let path = format!("/repos/{repo}/issues/{number}/comments");
         let reply: Value =
             serde_json::from_slice(&self.call("POST", &path, Some(&json!({ "body": body })))?)?;
-        Ok(reply["id"].as_i64().unwrap_or_default())
+        reply["id"].as_i64().filter(|id| *id > 0).context("Missing comment ID")
+    }
+
+    pub fn delete_comment(&self, repo: &str, id: i64) -> Result<()> {
+        self.call("DELETE", &format!("/repos/{repo}/issues/comments/{id}"), None).map(drop)
+    }
+
+    pub fn edit_comment(&self, repo: &str, id: i64, body: &str) -> Result<()> {
+        self.call("PATCH", &format!("/repos/{repo}/issues/comments/{id}"), Some(&json!({"body":body})))
+            .map(drop)
+    }
+
+    pub fn upload_image(&self, repo: &str, id: i64, path: &std::path::Path) -> Result<String> {
+        let name = path.file_name().and_then(|n| n.to_str()).context("Invalid filename")?;
+        self.upload_image_data(repo, id, name, std::fs::File::open(path)?)
+    }
+
+    pub fn upload_image_data(
+        &self,
+        repo: &str,
+        id: i64,
+        name: &str,
+        source: impl std::io::Read,
+    ) -> Result<String> {
+        use std::io::Read;
+        let path = std::path::Path::new(name);
+        let ext = path.extension().and_then(|x| x.to_str()).unwrap_or_default().to_ascii_lowercase();
+        let mime = match ext.as_str() {
+            "jpg" | "jpeg" => "jpeg",
+            "svg" => "svg+xml",
+            "png" | "webp" | "gif" | "bmp" | "avif" => &ext,
+            _ => bail!("{}", t("Bitte ein Bild auswählen", "Choose an image file")),
+        };
+        let name = name.replace(['"', '\\', '\r', '\n'], "_");
+        let boundary = format!("amboso{:016x}", getrandom::u64().map_err(|e| anyhow!("{e}"))?);
+        let mut data=format!("--{boundary}\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"{name}\"\r\nContent-Type: image/{mime}\r\n\r\n").into_bytes();
+        let size = source.take(BODY_LIMIT + 1).read_to_end(&mut data)?;
+        anyhow::ensure!(
+            size > 0 && size as u64 <= BODY_LIMIT,
+            "{}",
+            t("Bild ist leer oder zu groß", "Image is empty or too large")
+        );
+        data.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let asset: Attachment = serde_json::from_slice(&self.request(
+            "POST",
+            &format!("/repos/{repo}/issues/comments/{id}/assets"),
+            &format!("multipart/form-data; boundary={boundary}"),
+            Some(data),
+        )?)?;
+        let url = url::Url::parse(&asset.browser_download_url)?;
+        anyhow::ensure!(matches!(url.scheme(), "http" | "https"), "Invalid attachment URL");
+        Ok(format!(
+            "![{}]({})",
+            name.replace(['[', ']', '\\'], "_"),
+            url.as_str().replace('(', "%28").replace(')', "%29")
+        ))
     }
 
     /// `event` is `APPROVED`, `REQUEST_CHANGES` or `COMMENT`.
@@ -1213,6 +1277,59 @@ mod tests {
         let items: Vec<usize> = (0..500).collect();
         assert_eq!(side_by_side(&items, |n| n * 2), items.iter().map(|n| n * 2).collect::<Vec<_>>());
         assert!(side_by_side(&[] as &[usize], |n| *n).is_empty());
+    }
+
+    #[test]
+    fn comment_image_edit_and_delete() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let client = client(&base, &base);
+        let server = std::thread::spawn(move || {
+            for (method, path, response) in [
+                ("POST", "7/comments", r#"{"id":42}"#),
+                ("POST", "comments/42/assets", r#"{"browser_download_url":"https://g/attachments/abc"}"#),
+                ("PATCH", "comments/42", "{}"),
+                ("DELETE", "comments/42", ""),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut headers).unwrap() > 0)
+                }
+                assert!(headers.starts_with(&format!("{method} /api/v1/repos/o/r/issues/{path} ")));
+                let size = headers
+                    .lines()
+                    .find_map(|line| line.to_lowercase().strip_prefix("content-length: ")?.parse().ok())
+                    .unwrap_or(0);
+                let mut bytes = vec![0; size];
+                reader.read_exact(&mut bytes).unwrap();
+                if path.ends_with("assets") {
+                    assert!(headers.contains("multipart/form-data; boundary="));
+                    assert!(
+                        String::from_utf8_lossy(&bytes).contains(r#"name="attachment"; filename="app.png""#)
+                    );
+                    assert!(bytes.windows(8).any(|w| w == b"\x89PNG\r\n\x1a\n"));
+                } else if method == "PATCH" {
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["body"],
+                        "![app.png](https://g/attachments/abc)"
+                    );
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                )
+                .unwrap();
+            }
+        });
+        let id = client.comment("o/r", 7, "hello").unwrap();
+        let markdown = client.upload_image("o/r", id, std::path::Path::new("assets/app.png")).unwrap();
+        client.edit_comment("o/r", id, &markdown).unwrap();
+        client.delete_comment("o/r", id).unwrap();
+        server.join().unwrap();
     }
 
     fn client(base: &str, issuer: &str) -> Client {

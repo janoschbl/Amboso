@@ -870,6 +870,12 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match event {
+            IssueEvent::Preview(image) => {
+                let viewer = cx.new(|cx| {
+                    Viewer::from_picture(super::viewer::Picture::Preview(image.clone()), window, cx)
+                });
+                self.show_viewer(viewer, cx);
+            }
             IssueEvent::Subject(subject) => {
                 let tab = self
                     .tabs

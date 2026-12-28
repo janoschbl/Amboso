@@ -13,7 +13,7 @@ use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::suggest::Composer;
+use super::suggest::{AttachmentEvent, Composer, PendingImage};
 use super::{
     AskT3, RunT3, avatar, empty, error_line, icon, markdown, mention_mark, menu_icon, message_menu, meta,
     meta_box, state_look, subject_menu, text_tab,
@@ -40,7 +40,20 @@ pub enum Jump {
     End,
 }
 
+impl PendingImage {
+    /// Click handlers run outside rendering, so they cannot register a view with use_asset.
+    fn preview(&self, window: &mut Window, cx: &mut App) -> Option<Arc<RenderImage>> {
+        match self {
+            PendingImage::Clipboard { image, .. } => image.clone().get_render_image(window, cx),
+            PendingImage::File(path) => window
+                .get_asset::<ImgResourceLoader>(&Resource::Path(path.clone().into()), cx)
+                .and_then(Result::ok),
+        }
+    }
+}
+
 pub enum IssueEvent {
+    Preview(Arc<RenderImage>),
     /// Title or state are known or have changed.
     Subject(Subject),
     SignedOut,
@@ -196,6 +209,10 @@ pub struct IssueView {
     line: Option<LineRef>,
     line_composer: Entity<TextareaState>,
     line_field: Entity<Composer>,
+    editing: Option<i64>,
+    confirm_delete: Option<i64>,
+    images: Vec<PendingImage>,
+    draft: Option<(String, Vec<PendingImage>)>,
     sending: bool,
     send_error: Option<SharedString>,
     merging: bool,
@@ -224,7 +241,7 @@ impl IssueView {
                 .auto_grow(2, 12)
                 .placeholder(t("Kommentar zu dieser Zeile", "Comment on this line"))
         });
-        let _subscriptions = vec![
+        let mut _subscriptions = vec![
             cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { secondary: true, .. }) {
                     this.send(Send::Comment, window, cx);
@@ -241,6 +258,23 @@ impl IssueView {
             cx.new(|cx| Composer::new(client, repo, me, input, above, cx))
         };
         let (field, line_field) = (field(&composer, true), field(&line_composer, false));
+        _subscriptions.push(cx.subscribe(&field, |this, _, event: &AttachmentEvent, cx| {
+            if this.sending {
+                return;
+            }
+            match event {
+                AttachmentEvent::Pick => this.pick_images(cx),
+                AttachmentEvent::Paste(images) => {
+                    this.send_error = None;
+                    for image in images {
+                        if !this.images.contains(image) {
+                            this.images.push(image.clone());
+                        }
+                    }
+                    cx.notify();
+                }
+            }
+        }));
         let mut this = Self {
             client,
             subject,
@@ -264,6 +298,10 @@ impl IssueView {
             line: None,
             line_composer,
             line_field,
+            editing: None,
+            confirm_delete: None,
+            images: Vec::new(),
+            draft: None,
             sending: false,
             send_error: None,
             merging: false,
@@ -617,12 +655,175 @@ impl IssueView {
         cx.notify();
     }
 
+    fn pick_images(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(t("Bilder anhängen", "Attach images").into()),
+        });
+        let target = self.editing;
+        cx.spawn(async move |this, cx| {
+            let result = picked.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.sending || this.editing != target {
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        this.send_error = None;
+                        for path in paths {
+                            if path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|ext| crate::markdown::image_name(&format!("x.{ext}")))
+                            {
+                                let image = PendingImage::File(path);
+                                if !this.images.contains(&image) {
+                                    this.images.push(image)
+                                }
+                            } else {
+                                this.send_error =
+                                    Some(t("Bitte nur Bilder auswählen", "Choose image files only").into())
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => this.send_error = Some(e.to_string().into()),
+                    _ => return,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn finish_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing = None;
+        let (body, images) = self.draft.take().unwrap_or_default();
+        self.images = images;
+        self.composer.update(cx, |input, cx| input.set_value(body, window, cx));
+        self.send_error = None;
+        cx.notify();
+    }
+
+    fn save_comment(&mut self, mut body: String, window: &mut Window, cx: &mut Context<Self>) {
+        let (client, repo, number) = (self.client.clone(), self.subject.repo.clone(), self.subject.number);
+        let mut id = self.editing;
+        let mut images = self.images.clone();
+        let original = self.composer.read(cx).value().to_string();
+        self.sending = true;
+        self.send_error = None;
+        cx.notify();
+        let job = cx.background_executor().spawn(async move {
+            let result = (|| -> anyhow::Result<()> {
+                let comment = match id {
+                    Some(id) => id,
+                    None => {
+                        let new =
+                            client.comment(&repo, number, if body.is_empty() { "📷" } else { &body })?;
+                        id = Some(new);
+                        new
+                    }
+                };
+                while let Some(image) = images.first() {
+                    let markdown = match image {
+                        PendingImage::File(path) => client.upload_image(&repo, comment, path)?,
+                        PendingImage::Clipboard { name, image } => {
+                            client.upload_image_data(&repo, comment, name, image.bytes.as_slice())?
+                        }
+                    };
+                    if !body.is_empty() {
+                        body.push_str("\n\n")
+                    }
+                    body.push_str(&markdown);
+                    images.remove(0);
+                }
+                client.edit_comment(&repo, comment, &body)
+            })();
+            (result, id, body, images)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (result, id, body, images) = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.sending = false;
+                let current = this.composer.read(cx).value().to_string();
+                if current != original {
+                    let added = body.strip_prefix(original.trim()).unwrap_or_default();
+                    if !added.is_empty() {
+                        let updated = format!("{current}\n\n{}", added.trim_start());
+                        this.composer.update(cx, |input, cx| input.set_value(updated, window, cx));
+                    }
+                }
+                match result {
+                    Ok(()) => {
+                        if current == original {
+                            this.finish_edit(window, cx)
+                        } else {
+                            this.editing = id;
+                            this.images.clear();
+                        }
+                        this.jump = id.map(Jump::Comment);
+                    }
+                    Err(e) => {
+                        this.editing = id;
+                        this.images = images;
+                        if current == original && body != original.trim() {
+                            this.composer.update(cx, |input, cx| input.set_value(body, window, cx));
+                        }
+                        this.send_error = Some(format!("{e:#}").into());
+                    }
+                }
+                if id.is_some() {
+                    this.refresh(cx);
+                    cx.emit(IssueEvent::Changed);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn delete_comment(&mut self, id: i64, cx: &mut Context<Self>) {
+        if self.sending {
+            return;
+        }
+        self.confirm_delete = None;
+        self.sending = true;
+        self.send_error = None;
+        let client = self.client.clone();
+        let repo = self.subject.repo.clone();
+        let job = cx.background_executor().spawn(async move { client.delete_comment(&repo, id) });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.sending = false;
+                match result {
+                    Ok(()) => {
+                        this.refresh(cx);
+                        cx.emit(IssueEvent::Changed);
+                    }
+                    Err(e) => this.send_error = Some(format!("{e:#}").into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn send(&mut self, what: Send, window: &mut Window, cx: &mut Context<Self>) {
         if self.sending {
             return;
         }
         let input = if matches!(what, Send::Line) { &self.line_composer } else { &self.composer };
         let body = input.read(cx).value().trim().to_owned();
+        if matches!(what, Send::Comment)
+            && (self.editing.is_some() || !self.images.is_empty())
+            && (!body.is_empty() || !self.images.is_empty())
+        {
+            self.save_comment(body, window, cx);
+            return;
+        }
         // Forgejo refuses these without a text.
         if body.is_empty() && matches!(what, Send::Comment | Send::Line | Send::Reject) {
             input.update(cx, |input, cx| input.focus(window, cx));
@@ -928,7 +1129,7 @@ impl IssueView {
         }
     }
 
-    fn row(&mut self, index: usize, _: &mut Window, _: &mut Context<Self>) -> AnyElement {
+    fn row(&mut self, index: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.rows.get(index) else { return div().into_any_element() };
         let time = meta(ago(row.time));
         let name = div().font_weight(FontWeight::SEMIBOLD).child(row.user.login.clone());
@@ -955,6 +1156,54 @@ impl IssueView {
                 .into_any_element(),
         };
         let own = row.user.login == self.me;
+        let id = row.id;
+        let line = line.when(
+            own && id > 0
+                && matches!(row.kind, RowKind::Speech)
+                && row.action.is_empty()
+                && self.editing.is_none()
+                && !self.sending,
+            |line| {
+                let button = |key: &'static str| Button::new((key, id as u64)).ghost().h(px(22.)).px(px(6.));
+                if self.confirm_delete == Some(id) {
+                    line.child(button("cancel-delete").label(t("Abbrechen", "Cancel")).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.confirm_delete = None;
+                            cx.notify()
+                        },
+                    )))
+                    .child(
+                        button("confirm-delete")
+                            .label(t("Endgültig löschen", "Confirm delete"))
+                            .on_click(cx.listener(move |this, _, _, cx| this.delete_comment(id, cx))),
+                    )
+                } else {
+                    let source = row.source.clone();
+                    line.child(button("edit").label(t("Bearbeiten", "Edit")).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.draft = Some((
+                                this.composer.read(cx).value().to_string(),
+                                std::mem::take(&mut this.images),
+                            ));
+                            this.editing = Some(id);
+                            this.confirm_delete = None;
+                            this.send_error = None;
+                            this.composer.update(cx, |input, cx| {
+                                input.set_value(source.clone(), window, cx);
+                                input.focus(window, cx)
+                            });
+                            cx.notify();
+                        },
+                    )))
+                    .child(button("delete").label(t("Löschen", "Delete")).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.confirm_delete = Some(id);
+                            cx.notify()
+                        }),
+                    ))
+                }
+            },
+        );
         let highlighted = self.highlight == Some(row.id);
         let head = h_flex().id(("message", index)).items_start().w_full().gap(px(12.)).child(left).child(
             v_flex().flex_1().min_w_0().gap(px(6.)).child(line).when_some(row.text.as_ref(), |this, text| {
@@ -1050,6 +1299,8 @@ impl IssueView {
             && self.details.as_ref().is_some_and(|details| details.issue.user.login != self.me);
         let view = cx.entity();
         let sending = self.sending;
+        let editing = self.editing.is_some();
+        let simple = !editing && self.images.is_empty();
         let merged = self.subject.state == State::Merged;
         let button = |id: &'static str| Button::new(id).h(px(36.)).px(px(12.));
         v_flex()
@@ -1057,6 +1308,63 @@ impl IssueView {
             .pt(px(6.))
             .pb(px(12.))
             .gap(px(8.))
+            .when(!self.images.is_empty(), |panel| {
+                panel.child(h_flex().gap(px(8.)).id("pending-images").overflow_x_scroll().children(
+                    self.images.iter().enumerate().map(|(index, image)| {
+                        let source: ImageSource = match image {
+                            PendingImage::File(path) => path.clone().into(),
+                            PendingImage::Clipboard { image, .. } => image.clone().into(),
+                        };
+                        let pending = image.clone();
+                        let name = image.name().to_owned();
+                        div()
+                            .relative()
+                            .flex_none()
+                            .w(px(112.))
+                            .h(px(80.))
+                            .rounded(px(8.))
+                            .overflow_hidden()
+                            .bg(c(p().raised))
+                            .border_1()
+                            .border_color(c(p().border))
+                            .child(
+                                div()
+                                    .id(("preview-image", index))
+                                    .size_full()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |_, _, window, cx| {
+                                        if let Some(image) = pending.preview(window, cx) {
+                                            cx.emit(IssueEvent::Preview(image));
+                                        }
+                                    }))
+                                    .child(
+                                        img(source)
+                                            .size_full()
+                                            .object_fit(ObjectFit::Contain)
+                                            .with_fallback(move || meta(name.clone()).into_any_element()),
+                                    ),
+                            )
+                            .child(
+                                div().absolute().top(px(3.)).right(px(3.)).child(
+                                    super::icon_button(
+                                        ("remove-image", index),
+                                        "x",
+                                        t("Bild entfernen", "Remove image"),
+                                    )
+                                    .size(px(22.))
+                                    .rounded_full()
+                                    .bg(c(p().raised))
+                                    .when(!sending, |button| {
+                                        button.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.images.remove(index);
+                                            cx.notify();
+                                        }))
+                                    }),
+                                ),
+                            )
+                    }),
+                ))
+            })
             .when_some(self.send_error.clone().filter(|_| !self.merging), |this, error| {
                 this.child(error_line(error))
             })
@@ -1065,7 +1373,15 @@ impl IssueView {
                     .items_end()
                     .gap(px(8.))
                     .child(div().flex_1().min_w_0().child(self.field.clone()))
-                    .when(reviewable, |this| {
+                    .when(editing, |bar| {
+                        bar.child(
+                            button("cancel-edit")
+                                .label(t("Abbrechen", "Cancel"))
+                                .disabled(sending)
+                                .on_click(cx.listener(|this, _, window, cx| this.finish_edit(window, cx))),
+                        )
+                    })
+                    .when(reviewable && simple, |this| {
                         this.child(
                             button("approve").label(t("Freigeben", "Approve")).disabled(sending).on_click(
                                 cx.listener(|this, _, window, cx| this.send(Send::Approve, window, cx)),
@@ -1075,13 +1391,17 @@ impl IssueView {
                     .child(
                         button("comment")
                             .primary()
-                            .label(t("Kommentieren", "Comment"))
-                            .disabled(sending || !has_text)
+                            .label(if editing {
+                                t("Speichern", "Save")
+                            } else {
+                                t("Kommentieren", "Comment")
+                            })
+                            .disabled(sending || (!has_text && self.images.is_empty()))
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.send(Send::Comment, window, cx)),
                             ),
                     )
-                    .when(!merged, |this| {
+                    .when(!merged && simple, |this| {
                         this.child(
                             Button::new("more")
                                 .size(px(36.))
@@ -1950,6 +2270,52 @@ fn describe(event: &Event, details: &Details) -> Option<(RowKind, String)> {
 mod tests {
     use super::{differing, reviewers};
     use crate::api::Details;
+
+    #[gpui_kit::test]
+    fn click_pending_thumbnail(cx: &mut gpui_kit::TestAppContext) {
+        use super::PendingImage;
+        use gpui_kit::*;
+        use std::sync::Arc;
+        struct Thumbnail {
+            image: PendingImage,
+            opened: bool,
+        }
+        impl Render for Thumbnail {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let source: ImageSource = match &self.image {
+                    PendingImage::File(path) => path.clone().into(),
+                    PendingImage::Clipboard { image, .. } => image.clone().into(),
+                };
+                div()
+                    .id("thumb")
+                    .size(px(80.))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.opened = this.image.preview(window, cx).is_some();
+                    }))
+                    .child(img(source).size_full())
+            }
+        }
+        cx.update(gpui_kit::init);
+        for image in [
+            PendingImage::Clipboard {
+                name: "paste.png".into(),
+                image: Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    include_bytes!("../../assets/app.png").to_vec(),
+                )),
+            },
+            PendingImage::File(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/app.png")),
+        ] {
+            let (thumb, window) = cx.add_window_view(move |_, _| Thumbnail { image, opened: false });
+            window.run_until_parked();
+            window.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            window.run_until_parked();
+            window.simulate_click(point(px(30.), px(30.)), Modifiers::default());
+            assert!(thumb.read_with(window, |thumb, _| thumb.opened));
+        }
+    }
 
     /// Every small old and new list: replacing the reported range must give the new one.
     #[test]

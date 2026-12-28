@@ -2,8 +2,13 @@ use super::icon_button;
 use crate::i18n::t;
 use gpui_kit::*;
 
+pub enum Picture {
+    Remote(Resource),
+    Preview(std::sync::Arc<RenderImage>),
+}
+
 pub struct Viewer {
-    resource: Resource,
+    resource: Picture,
     focus: FocusHandle,
     previous: Option<FocusHandle>,
     zoom: f32,
@@ -15,7 +20,10 @@ impl EventEmitter<DismissEvent> for Viewer {}
 
 impl Viewer {
     pub fn new(url: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let resource = Resource::Uri(url.to_owned().into());
+        Self::from_picture(Picture::Remote(Resource::Uri(url.to_owned().into())), window, cx)
+    }
+
+    pub fn from_picture(resource: Picture, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let previous = window.focused(cx);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -43,7 +51,10 @@ impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
         let center = point(viewport.width / 2., viewport.height / 2.);
-        let loaded = window.use_asset::<ImgResourceLoader>(&self.resource, cx);
+        let loaded = match &self.resource {
+            Picture::Remote(resource) => window.use_asset::<ImgResourceLoader>(resource, cx),
+            Picture::Preview(image) => Some(Ok(image.clone())),
+        };
         let content = match loaded {
             Some(Ok(image)) => {
                 let native = image.size(0).map(|v| v.0 as f32);
@@ -204,6 +215,26 @@ mod tests {
         assert_eq!(*closed.lock().unwrap(), 1);
         cx.simulate_keystrokes("escape");
         assert_eq!(*closed.lock().unwrap(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn preview_pasted_png_before_upload(cx: &mut TestAppContext) {
+        use gpui_kit::{Image, ImageFormat};
+        setup(cx);
+        let image =
+            Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../../assets/app.png").to_vec()));
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let decoded = image.to_image_data(cx.svg_renderer()).unwrap();
+            super::Viewer::from_picture(super::Picture::Preview(decoded), window, cx)
+        });
+        cx.run_until_parked();
+        let center = cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let size = window.viewport_size();
+            point(size.width / 2., size.height / 2.)
+        });
+        cx.simulate_click(center, Modifiers::default());
+        cx.simulate_keystrokes("escape");
     }
 
     #[gpui_kit::test]
