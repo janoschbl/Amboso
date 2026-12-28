@@ -144,6 +144,7 @@ pub fn avatar(user: &User, size: f32) -> AnyElement {
     let fallback = move || {
         div()
             .size(px(size))
+            .flex_none()
             .rounded_full()
             .bg(color)
             .flex()
