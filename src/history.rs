@@ -1,0 +1,133 @@
+//! The last known state of every conversation that was opened or got ready to be, so that a tab
+//! shows it at once and only has to add what is new. They stay until somebody signs out.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+
+use sha2::{Digest as _, Sha256};
+
+use crate::api::Details;
+use crate::store;
+
+/// How often everything was forgotten. A write that was asked for before that must not come back.
+static ROUND: Mutex<u64> = Mutex::new(0);
+
+fn lock() -> MutexGuard<'static, u64> {
+    ROUND.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn dir() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("amboso-test-{}", std::process::id()));
+    }
+    if std::env::var_os("AMBOSO_CONFIG_DIR").is_some() {
+        return store::config_dir().join("history");
+    }
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let Some(dirs) = directories::ProjectDirs::from("", "", "amboso") else {
+            return store::config_dir().join("history");
+        };
+        let dir = dirs.data_local_dir().join("history");
+        move_here(&dirs.cache_dir().join("history"), &dir);
+        dir
+    })
+    .clone()
+}
+
+/// They used to be in the cache folder, which anybody may empty at any time.
+fn move_here(old: &Path, dir: &Path) {
+    if dir.exists() || !old.exists() {
+        return;
+    }
+    let result = dir.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::rename(old, dir));
+    if let Err(error) = result {
+        eprintln!("amboso: could not move the kept conversations: {error}");
+    }
+}
+
+/// Where one conversation is kept, as one user of one server sees it.
+#[derive(Clone)]
+pub struct Place {
+    path: PathBuf,
+    round: u64,
+}
+
+impl Place {
+    pub fn new(server: &str, me: &str, repo: &str, number: u64) -> Self {
+        let key = format!("{server}\n{me}\n{}\n{number}", repo.to_lowercase());
+        let name: String = Sha256::digest(key).iter().map(|byte| format!("{byte:02x}")).collect();
+        Self { path: dir().join(name + ".json"), round: *lock() }
+    }
+
+    /// `None` as well when another version of the app wrote something this one cannot read.
+    pub fn load(&self) -> Option<Details> {
+        serde_json::from_slice(&fs::read(&self.path).ok()?).ok()
+    }
+
+    /// Blocking, call it from the background executor.
+    pub fn save(&self, details: &Details) {
+        self.write(&self.path, details);
+    }
+
+    fn write(&self, path: &Path, what: &impl serde::Serialize) {
+        let result = serde_json::to_vec(what).map_err(Into::into).and_then(|bytes| {
+            let round = lock();
+            if *round != self.round {
+                return Ok(());
+            }
+            store::write_private(path, &bytes)
+        });
+        if let Err(error) = result {
+            eprintln!("amboso: could not keep a conversation: {error:#}");
+        }
+    }
+}
+
+/// For signing out: nothing of the account stays on the disk.
+pub fn forget() {
+    let mut round = lock();
+    *round += 1;
+    if let Err(error) = fs::remove_dir_all(dir())
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("amboso: could not remove the kept conversations: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_was_in_the_cache_moves_once() {
+        let root = std::env::temp_dir().join(format!("amboso-move-{}", std::process::id()));
+        let (old, new) = (root.join("cache/history"), root.join("data/amboso/history"));
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("a.json"), "1").unwrap();
+        move_here(&old, &new);
+        assert!(!old.exists() && new.join("a.json").exists());
+        // An older version was started again. Its files must not replace the newer ones.
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("b.json"), "2").unwrap();
+        move_here(&old, &new);
+        assert!(new.join("a.json").exists() && !new.join("b.json").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn every_account_and_conversation_has_its_own_place() {
+        let path = |server, me, repo, number| Place::new(server, me, repo, number).path;
+        let one = path("https://a", "me", "o/r", 1);
+        assert_eq!(one, path("https://a", "me", "O/R", 1));
+        for other in [
+            path("https://b", "me", "o/r", 1),
+            path("https://a", "ada", "o/r", 1),
+            path("https://a", "me", "o/s", 1),
+            path("https://a", "me", "o/r", 11),
+        ] {
+            assert_ne!(one, other);
+        }
+    }
+}

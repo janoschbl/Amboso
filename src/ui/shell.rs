@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -19,14 +19,15 @@ use super::login::{LoginView, SignedIn};
 use super::repo::RepoView;
 use super::viewer::Viewer;
 use super::{
-    AskT3, CopyLink, CopyText, OpenLink, OpenSubject, OpenWeb, PickFolder, PutAside, RunT3, avatar,
-    button_box, empty, error_line, icon, icon_button, issue_row, list_row, mention_mark, meta, meta_box,
-    numbered, subject_icon, subject_menu,
+    AskT3, CopyLink, CopyText, OpenLink, OpenSubject, OpenWeb, PickFolder, Prepare, PutAside, RunT3, aim,
+    avatar, button_box, empty, error_line, icon, icon_button, issue_row, list_row, mention_mark, meta,
+    meta_box, numbered, subject_icon, subject_menu,
 };
 use crate::api::{
     Client, ImageHttp, Issue, Kind, Message, Notification, Preview, Repo, SignedOut, Spot, Subject, Talks,
     User, Waiting,
 };
+use crate::history::Place;
 use crate::i18n::{ago, t};
 use crate::instance::{self, Errand};
 use crate::store::{self, Settings};
@@ -124,6 +125,17 @@ enum Page {
     Repo(Entity<RepoView>),
 }
 
+/// Loaded because the mouse went there, and not opened yet.
+struct Ready {
+    subject: Subject,
+    page: Page,
+    since: Instant,
+}
+
+/// So many are kept ready, and for so long. After that they are on the disk anyway.
+const READY: usize = 6;
+const READY_FOR: Duration = Duration::from_secs(60);
+
 struct Tab {
     subject: Subject,
     /// Restored tabs load when they are first looked at.
@@ -197,6 +209,11 @@ pub struct Shell {
     tabs: Vec<Tab>,
     active: Option<usize>,
     closed: Vec<Subject>,
+    ready: Vec<Ready>,
+    /// Reads the listed conversations before anybody asks for them.
+    ahead: Option<Task<()>>,
+    /// The ones that were looked at for that, as they were then.
+    looked_at: HashSet<String>,
     tab_scroll: ScrollHandle,
     palette: Option<Palette>,
     viewer: Option<(Entity<Viewer>, Subscription)>,
@@ -263,6 +280,9 @@ impl Shell {
             tabs: Vec::new(),
             active: None,
             closed: Vec::new(),
+            ready: Vec::new(),
+            ahead: None,
+            looked_at: HashSet::new(),
             tab_scroll: ScrollHandle::new(),
             palette: None,
             viewer: None,
@@ -293,8 +313,14 @@ impl Shell {
     /// Sign in with the stored login. Reading the keyring can wait for the user, so off the UI thread.
     fn resume(&mut self, server: String, window: &mut Window, cx: &mut Context<Self>) {
         let address = server.clone();
+        let known = self.settings.me.clone().zip(self.settings.issuer.clone());
         let job = cx.background_executor().spawn(async move {
             let Some(tokens) = store::load_tokens(&address) else { anyhow::bail!(SignedOut) };
+            // Same person as the last time: start with what is kept. The first poll finds out
+            // whether the server still agrees.
+            if let Some((me, issuer)) = known {
+                return Ok((Arc::new(Client::new(address, issuer, tokens)), me));
+            }
             let issuer =
                 crate::auth::discover(&address).map_or_else(|_| address.clone(), |server| server.issuer);
             let client = Client::new(address, issuer, tokens);
@@ -358,6 +384,9 @@ impl Shell {
         (self.read, self.pulls, self.issues, self.repos) = (None, None, None, None);
         self.tabs.clear();
         self.closed.clear();
+        self.ready.clear();
+        self.ahead = None;
+        self.looked_at.clear();
         self.active = None;
     }
 
@@ -369,6 +398,9 @@ impl Shell {
             self.settings.seen = None;
             self.settings.hidden.clear();
         }
+        self.settings.issuer = Some(client.issuer.clone());
+        self.settings.me = Some(me.clone());
+        self.check_account(client.clone(), cx);
         *self.images.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(client.clone());
         self.session = Some(Session { client, me });
         self.login = None;
@@ -414,6 +446,101 @@ impl Shell {
             }
         }));
         cx.notify();
+    }
+
+    /// A new name or picture, or another address of the server, since they were remembered.
+    fn check_account(&mut self, client: Arc<Client>, cx: &mut Context<Self>) {
+        let job = cx.background_executor().spawn(async move {
+            let issuer = crate::auth::discover(&client.base).ok().map(|server| server.issuer);
+            (client.me().ok(), issuer, client)
+        });
+        cx.spawn(async move |this, cx| {
+            let (me, issuer, client) = job.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(session) = this.session.as_mut().filter(|now| Arc::ptr_eq(&now.client, &client))
+                else {
+                    return;
+                };
+                if let Some(me) = me {
+                    this.settings.me = Some(me.clone());
+                    session.me = me;
+                }
+                // Links are read with it from the next start on.
+                if issuer.is_some() {
+                    this.settings.issuer = issuer;
+                }
+                this.settings.save();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The mouse is about to click on this. Load it now, so that the click finds it done.
+    fn prepare(&mut self, subject: &Subject, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        self.ready.retain(|ready| ready.since.elapsed() < READY_FOR);
+        let open = self.tabs.iter().any(|tab| tab.page.is_some() && tab.subject.same(subject));
+        if open || self.ready.iter().any(|ready| ready.subject.same(subject)) {
+            return;
+        }
+        let (client, subject, me) = (session.client.clone(), subject.clone(), session.me.login.clone());
+        let page = if subject.number == 0 {
+            Page::Repo(cx.new(|cx| RepoView::new(client, subject.repo.clone(), cx)))
+        } else {
+            Page::Issue(cx.new(|cx| IssueView::prepare(client, subject.clone(), me, window, cx)))
+        };
+        if self.ready.len() >= READY {
+            self.ready.remove(0);
+        }
+        self.ready.push(Ready { subject, page, since: Instant::now() });
+    }
+
+    /// Keep a copy of everything that is listed, one after the other, so that even the first click
+    /// on it does not wait. Only what is missing or older than the list is asked for.
+    fn keep_listed(&mut self, cx: &mut Context<Self>) {
+        if self.ahead.is_some() {
+            return;
+        }
+        let Some(session) = &self.session else { return };
+        let listed = |issue: &Issue| (issue.subject(""), Some(issue.updated_at));
+        let groups = |groups: &Option<Groups>| -> Vec<_> {
+            groups.iter().flatten().flat_map(|(_, issues)| issues.iter().map(listed)).collect()
+        };
+        let mut wanted: Vec<_> = self.waiting.iter().map(|item| listed(&item.issue)).collect();
+        wanted.extend(groups(&self.pulls));
+        wanted.extend(
+            self.inbox_items()
+                .iter()
+                .filter_map(|item| Some((item.target()?, item.unread.then_some(item.updated_at)))),
+        );
+        wanted.extend(self.tabs.iter().map(|tab| (tab.subject.clone(), None)));
+        wanted.extend(groups(&self.issues));
+        wanted.retain(|(subject, time)| {
+            subject.number > 0 && self.looked_at.insert(format!("{} {time:?}", subject.path()))
+        });
+        if wanted.is_empty() {
+            return;
+        }
+        let (client, me) = (session.client.clone(), session.me.login.clone());
+        self.ahead = Some(cx.spawn(async move |this, cx| {
+            for (subject, time) in wanted {
+                let client = client.clone();
+                let place = Place::new(&client.base, &me, &subject.repo, subject.number);
+                let job = cx.background_executor().spawn(async move {
+                    let kept = place.load();
+                    if kept.is_some_and(|kept| time.is_none_or(|time| kept.issue.updated_at >= time)) {
+                        return;
+                    }
+                    // One that cannot be read is simply loaded when it is opened.
+                    if let Ok(details) = client.details(&subject.repo, subject.number) {
+                        place.save(&details);
+                    }
+                });
+                job.await;
+            }
+            let _ = this.update(cx, |this, _| this.ahead = None);
+        }));
     }
 
     fn watch(&mut self, full: bool, cx: &mut Context<Self>) {
@@ -545,6 +672,7 @@ impl Shell {
             }
         }
         self.fetch_previews(announce, window, cx);
+        self.keep_listed(cx);
         cx.notify();
     }
 
@@ -704,6 +832,7 @@ impl Shell {
                     this.repos = repos;
                 }
                 this.fill_previews();
+                this.keep_listed(cx);
                 cx.notify();
             });
         }));
@@ -847,7 +976,20 @@ impl Shell {
         } else if tab.page.is_none() {
             let (client, subject, me) =
                 (session.client.clone(), tab.subject.clone(), session.me.login.clone());
-            if subject.number == 0 {
+            let ready = self.ready.iter().position(|ready| ready.subject.same(&subject));
+            if let Some(ready) = ready.map(|index| self.ready.remove(index)) {
+                match &ready.page {
+                    Page::Issue(view) => {
+                        tab._events = Some(cx.subscribe_in(view, window, Self::issue_event));
+                        view.update(cx, |view, cx| view.wake(jump, cx));
+                    }
+                    Page::Repo(view) if ready.since.elapsed() > LIVE => {
+                        view.update(cx, |view, cx| view.refresh(cx));
+                    }
+                    Page::Repo(_) => {}
+                }
+                tab.page = Some(ready.page);
+            } else if subject.number == 0 {
                 tab.page = Some(Page::Repo(cx.new(|cx| RepoView::new(client, subject.repo, cx))));
             } else {
                 let view = cx.new(|cx| IssueView::new(client, subject, me, jump, window, cx));
@@ -1083,6 +1225,9 @@ impl Shell {
         if self.session.is_none() {
             return;
         }
+        if let Some(Prepare(subject)) = any.downcast_ref() {
+            return self.prepare(subject, window, cx);
+        }
         let previous_section = self.section;
         if let Some(OpenLink(url)) = any.downcast_ref() {
             self.open_link(url, window, cx);
@@ -1113,9 +1258,9 @@ impl Shell {
         } else if any.is::<TogglePalette>() {
             self.toggle_palette(window, cx);
         } else if any.is::<PaletteUp>() {
-            self.palette_step(-1, cx);
+            self.palette_step(-1, window, cx);
         } else if any.is::<PaletteDown>() {
-            self.palette_step(1, cx);
+            self.palette_step(1, window, cx);
         } else if any.is::<CloseTab>() {
             if let Some(active) = self.active {
                 self.close(active, window, cx);
@@ -1151,6 +1296,7 @@ impl Shell {
             if let Some(server) = &self.settings.server {
                 store::delete_tokens(server);
             }
+            crate::history::forget();
             self.settings = Settings {
                 server: self.settings.server.clone(),
                 light: self.settings.light,
@@ -1229,13 +1375,16 @@ impl Shell {
         self.open(subject, comment.map_or(Jump::Default, Jump::Comment), window, cx);
     }
 
-    fn palette_step(&mut self, by: isize, cx: &mut Context<Self>) {
-        let count = self.palette_items(cx).len();
+    fn palette_step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.palette_items(cx);
+        let count = items.len();
         if let Some(palette) = &mut self.palette
             && count > 0
         {
             palette.selected = (palette.selected as isize + by).rem_euclid(count as isize) as usize;
             palette.scroll.scroll_to_item(palette.selected);
+            let next = &items[palette.selected];
+            self.prepare(next, window, cx);
         }
     }
 
@@ -1484,6 +1633,7 @@ impl Shell {
                         let menu = subject.clone();
                         let open = repo.open_pr_counter;
                         list_row(index, is_current(&subject))
+                            .child(aim::subject(&subject))
                             .child(icon(if repo.private { "lock" } else { "repo" }).mt(px(2.)))
                             .child(
                                 v_flex()
@@ -1751,6 +1901,7 @@ impl Shell {
             note,
             says,
         )
+        .child(aim::subject(&subject))
         .on_click(cx.listener(move |this, _, window, cx| this.open(target.clone(), jump, window, cx)))
         .on_mouse_down(
             MouseButton::Middle,
@@ -1795,6 +1946,7 @@ impl Shell {
             None,
             says,
         )
+        .children(target.as_ref().map(aim::subject))
         .on_click(cx.listener(move |this, _, window, cx| this.open_notification(id, window, cx)))
         .on_mouse_down(
             MouseButton::Middle,
@@ -1867,6 +2019,7 @@ impl Shell {
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                     })
+                    .child(aim::subject(subject))
                     .child(subject_icon(subject))
                     .children(number.map(|number| {
                         div()
@@ -2017,6 +2170,7 @@ impl Shell {
                                 let title = if subject.number == 0 { &subject.repo } else { &subject.title };
                                 h_flex()
                                     .id(index)
+                                    .relative()
                                     .flex_none()
                                     .h(px(36.))
                                     .px(px(10.))
@@ -2025,6 +2179,7 @@ impl Shell {
                                     .cursor_pointer()
                                     .when(index == palette.selected, |this| this.bg(c(p().popup_hover)))
                                     .hover(|style| style.bg(c(p().popup_hover)))
+                                    .child(aim::subject(&subject))
                                     .child(subject_icon(&subject))
                                     .child(div().flex_1().min_w_0().truncate().child(title.clone()))
                                     .child(meta(place).flex_none())
@@ -2209,6 +2364,7 @@ fn focus_window(rule: String, cx: &mut Context<Shell>) {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        aim::clear();
         let base = v_flex()
             .size_full()
             .track_focus(&self.focus)
@@ -2270,6 +2426,7 @@ impl Render for Shell {
                     .child(self.side_edge(cx))
                     .child(self.main(cx)),
             )
+            .children((self.palette.is_some() || self.viewer.is_some()).then(aim::cover))
             .children(self.palette.as_ref().map(|palette| self.palette_view(palette, cx)))
             .children(self.notice.clone().map(|(text, error)| {
                 div().absolute().bottom(px(76.)).left_0().right_0().flex().justify_center().child(
@@ -2292,6 +2449,7 @@ impl Render for Shell {
                 )
             }))
             .children(self.viewer.as_ref().map(|(viewer, _)| viewer.clone()))
+            .child(aim::watch())
     }
 }
 

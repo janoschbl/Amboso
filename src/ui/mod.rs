@@ -1,3 +1,4 @@
+pub mod aim;
 pub mod issue;
 pub mod login;
 pub mod repo;
@@ -28,6 +29,11 @@ pub struct OpenLink(pub SharedString);
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = amboso, no_json)]
 pub struct OpenSubject(pub Subject);
+
+/// It will probably be opened next.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = amboso, no_json)]
+pub struct Prepare(pub Subject);
 
 /// A draft in T3 Code.
 #[derive(Clone, PartialEq, Action)]
@@ -198,6 +204,7 @@ pub fn text_tab(
 ) -> Stateful<Div> {
     h_flex()
         .id(id.into())
+        .relative()
         .h(px(36.))
         .gap(px(6.))
         .border_b_2()
@@ -234,6 +241,7 @@ pub fn issue_row(
     let subject = issue.subject(repo);
     let menu = subject.clone();
     list_row(id, active)
+        .child(aim::subject(&subject))
         .child(div().pt(px(2.)).child(subject_icon(&subject)))
         .child(
             v_flex()
@@ -295,6 +303,7 @@ pub fn numbered(number: u64, title: &str) -> Div {
 pub fn list_row(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
     h_flex()
         .id(id.into())
+        .relative()
         .items_start()
         .w_full()
         .gap(px(10.))

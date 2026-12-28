@@ -108,7 +108,8 @@ Then start Amboso, enter your server and sign in through the browser.
 <summary><b>Tabs</b></summary>
 
 - Like in a browser: they shrink and survive a restart
-- A conversation opens at its newest entry
+- A conversation opens at its newest entry. One you had open before is there at once, and what is
+  new follows at the bottom
 - New comments, reviews, pushes and checks show up within a few seconds, and at the end of a
   conversation the view follows along
 - A repository tab turns into the pull request you open from it
@@ -151,6 +152,8 @@ the right click and share menus. T3 Code has to run on the same machine.
   "tea" and nobody has to register an application
 - An access token works if a server has that application disabled
 - The login is kept in the system keyring, or in a file only you can read if there is no keyring
+- Conversations you opened and those in your lists are kept in `~/.local/share/amboso`, in files only
+  you can read. Signing out deletes them
 
 </details>
 

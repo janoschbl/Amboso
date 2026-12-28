@@ -6,6 +6,7 @@ mod api;
 mod assets;
 mod auth;
 mod diff;
+mod history;
 mod i18n;
 mod instance;
 mod markdown;
@@ -81,6 +82,7 @@ fn main() {
             [
                 ui::OpenLink,
                 ui::OpenSubject,
+                ui::Prepare,
                 ui::AskT3,
                 ui::RunT3,
                 ui::PickFolder,

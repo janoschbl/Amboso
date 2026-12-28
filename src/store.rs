@@ -8,12 +8,15 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::api::{Subject, Tokens};
+use crate::api::{Subject, Tokens, User};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub server: Option<String>,
+    /// Who was signed in and how the server calls itself, so that the next start need not ask.
+    pub me: Option<User>,
+    pub issuer: Option<String>,
     pub light: bool,
     pub tabs: Vec<Subject>,
     pub active_tab: Option<usize>,
@@ -41,7 +44,7 @@ pub fn config_dir() -> PathBuf {
 }
 
 /// Write to a sibling and rename, so a crash never leaves half a file. Only the user may read it.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().context("no parent folder")?;
     fs::create_dir_all(dir)?;
     let temp = path.with_extension("tmp");

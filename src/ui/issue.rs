@@ -15,14 +15,15 @@ use gpui_kit::*;
 
 use super::suggest::{AttachmentEvent, Composer, PendingImage};
 use super::{
-    AskT3, RunT3, avatar, empty, error_line, icon, markdown, mention_mark, menu_icon, message_menu, meta,
-    meta_box, state_look, subject_menu, text_tab,
+    AskT3, RunT3, aim, avatar, empty, error_line, icon, markdown, mention_mark, menu_icon, message_menu,
+    meta, meta_box, state_look, subject_menu, text_tab,
 };
 use crate::api::{
     Client, Commit, Details, Event, Kind, LineRef, Message, ReviewComment, SignedOut, Spot, State, Subject,
     User,
 };
 use crate::diff::{self, Change, File, FileChange};
+use crate::history::Place;
 use crate::i18n::{ago, t};
 use crate::markdown::{mention_ranges, mentions, prepare};
 use crate::theme::{self, MONO_FONT, c, ca, p};
@@ -202,6 +203,16 @@ pub struct IssueView {
     me: String,
     page: Page,
     details: Option<Details>,
+    /// Got ready before anybody asked for it, and not on screen yet.
+    asleep: bool,
+    /// What a sleeping view will show, and the texts of it that are read already.
+    pending: Option<Details>,
+    ahead: Vec<Row>,
+    ahead_load: Option<Task<()>>,
+    /// Where the conversation is kept for the next time.
+    place: Place,
+    /// `details` are what was kept, and the server has not answered yet.
+    from_disk: bool,
     error: Option<SharedString>,
     load: Option<Task<()>>,
     jump: Option<Jump>,
@@ -210,6 +221,8 @@ pub struct IssueView {
     list: ListState,
     files: Option<Result<Files, SharedString>>,
     files_load: Option<Task<()>>,
+    /// The files are on their way, their colours may still follow after that.
+    files_coming: bool,
     /// Something was pushed while a comment on a line was being written.
     files_stale: bool,
     diff_list: ListState,
@@ -235,12 +248,79 @@ pub struct IssueView {
     _subscriptions: Vec<Subscription>,
 }
 
+/// How many entries are read in one go before the click. More would make the mouse stutter.
+const AHEAD: usize = 8;
+
 impl IssueView {
     pub fn new(
         client: Arc<Client>,
         subject: Subject,
         me: String,
         jump: Jump,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::blank(client, subject, me, window, cx);
+        this.wake(jump, cx);
+        this
+    }
+
+    /// Load everything for a tab that is probably opened next. `wake` puts it on screen.
+    pub fn prepare(
+        client: Arc<Client>,
+        subject: Subject,
+        me: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::blank(client, subject, me, window, cx);
+        if let Some(details) = this.place.load() {
+            this.read_ahead(details, cx);
+        }
+        this.refresh(cx);
+        this
+    }
+
+    /// Reading the texts takes the longest, so it is done bit by bit between the frames.
+    fn read_ahead(&mut self, details: Details, cx: &mut Context<Self>) {
+        self.pending = Some(details.clone());
+        self.ahead_load = Some(cx.spawn(async move |this, cx| {
+            let mut part = Details { events: Vec::new(), ..details.clone() };
+            for events in details.events.chunks(AHEAD) {
+                part.events.extend_from_slice(events);
+                let read = this.update(cx, |this, cx| {
+                    let old = std::mem::take(&mut this.ahead);
+                    this.ahead = build_rows(&part, &this.client, &this.subject.repo, &this.me, old, cx);
+                });
+                if read.is_err() {
+                    return;
+                }
+                cx.background_executor().timer(std::time::Duration::from_millis(8)).await;
+            }
+        }));
+    }
+
+    /// The click has come.
+    pub fn wake(&mut self, jump: Jump, cx: &mut Context<Self>) {
+        self.asleep = false;
+        self.ahead_load = None;
+        self.jump = Some(jump);
+        self.error = None;
+        // Read right here, so that already the first frame has it. What was got ready may miss
+        // the newest message as well, so it counts as kept until the server has answered again.
+        if let Some(details) = self.pending.take().or_else(|| self.place.load()) {
+            self.show(details, true, cx);
+        }
+        if self.load.is_none() {
+            self.refresh(cx);
+        }
+        cx.notify();
+    }
+
+    fn blank(
+        client: Arc<Client>,
+        subject: Subject,
+        me: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -288,7 +368,8 @@ impl IssueView {
                 }
             }
         }));
-        let mut this = Self {
+        let place = Place::new(&client.base, &me, &subject.repo, subject.number);
+        Self {
             reactions: HashMap::new(),
             reacting: HashSet::new(),
             client,
@@ -296,14 +377,20 @@ impl IssueView {
             me,
             page: Page::Conversation,
             details: None,
+            asleep: true,
+            pending: None,
+            ahead: Vec::new(),
+            ahead_load: None,
+            from_disk: false,
             error: None,
             load: None,
-            jump: Some(jump),
+            jump: None,
             highlight: None,
             rows: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(800.)),
             files: None,
             files_load: None,
+            files_coming: false,
             files_stale: false,
             diff_list: ListState::new(0, ListAlignment::Top, px(600.)),
             commits: None,
@@ -322,15 +409,14 @@ impl IssueView {
             merging: false,
             merge_head: String::new(),
             merge_style: None,
+            place,
             _subscriptions,
-        };
-        this.refresh(cx);
-        this
+        }
     }
 
     /// The colours of the code belong to the theme it was read with.
     pub fn theme_changed(&mut self, cx: &mut Context<Self>) {
-        self.files = None;
+        self.drop_files();
         if self.page == Page::Files {
             self.load_files(cx);
         }
@@ -353,7 +439,7 @@ impl IssueView {
             let _ = this.update(cx, |this, cx| {
                 this.load = None;
                 match result {
-                    Ok(details) => this.show(details, cx),
+                    Ok(details) => this.arrived(details, cx),
                     Err(error) => {
                         if error.is::<SignedOut>() {
                             cx.emit(IssueEvent::SignedOut);
@@ -387,6 +473,8 @@ impl IssueView {
         let Some(seen) = self.details.clone().filter(|_| self.load.is_none() && !self.sending) else {
             return;
         };
+        // After a failed read the cheap look is not enough to say that all is well again.
+        let full = full || self.error.is_some();
         let (client, repo) = (self.client.clone(), self.subject.repo.clone());
         let job = cx.background_executor().spawn(async move {
             if !full && !client.changed(&repo, &seen)? {
@@ -400,10 +488,15 @@ impl IssueView {
                 this.load = None;
                 match result {
                     // Nothing on screen moves unless something really is different.
-                    Ok(Some(details)) if this.details.as_ref() != Some(&details) => {
-                        this.show(details, cx);
-                        cx.emit(IssueEvent::Changed);
-                        cx.notify();
+                    Ok(Some(details)) => {
+                        let different = this.details.as_ref() != Some(&details);
+                        if different || this.from_disk || this.error.is_some() {
+                            this.arrived(details, cx);
+                            cx.notify();
+                        }
+                        if different {
+                            cx.emit(IssueEvent::Changed);
+                        }
                     }
                     Err(error) if error.is::<SignedOut>() => cx.emit(IssueEvent::SignedOut),
                     // The next look tries again, the shell says when the server is gone.
@@ -413,9 +506,26 @@ impl IssueView {
         }));
     }
 
-    fn show(&mut self, details: Details, cx: &mut Context<Self>) {
+    /// Fresh from the server: show it and keep it for the next time.
+    fn arrived(&mut self, details: Details, cx: &mut Context<Self>) {
+        let (place, copy) = (self.place.clone(), details.clone());
+        cx.background_executor().spawn(async move { place.save(&copy) }).detach();
+        if self.asleep {
+            if self.pending.as_ref() != Some(&details) {
+                self.read_ahead(details, cx);
+            }
+            return;
+        }
+        self.show(details, false, cx);
+    }
+
+    fn show(&mut self, details: Details, from_disk: bool, cx: &mut Context<Self>) {
         self.error = None;
-        self.reactions.retain(|id, _| self.reacting.contains(id));
+        let after_kept = std::mem::replace(&mut self.from_disk, from_disk);
+        // The kept conversation has no reactions. What is there was read a moment ago.
+        if !after_kept {
+            self.reactions.retain(|id, _| self.reacting.contains(id));
+        }
         let subject = details.issue.subject(&self.subject.repo);
         if subject != self.subject {
             self.subject = subject.clone();
@@ -427,8 +537,9 @@ impl IssueView {
 
         // Somebody who is at the end wants to see what comes next.
         let at_end = self.at_end();
-        let old = std::mem::take(&mut self.rows);
+        let mut old = std::mem::take(&mut self.rows);
         let old_looks: Vec<Look> = old.iter().map(Row::look).collect();
+        old.append(&mut self.ahead);
         self.rows = build_rows(&details, &self.client, &self.subject.repo, &self.me, old, cx);
         let looks: Vec<Look> = self.rows.iter().map(Row::look).collect();
         // Only what differs is measured again, so the reading position stays where it is.
@@ -451,10 +562,21 @@ impl IssueView {
         match self.jump.take() {
             Some(Jump::Comment(id)) => match self.row_of(id) {
                 Some(index) => self.go_to_row(index),
-                // Deleted by now, or something the history leaves out.
-                None => self.go_to_row(self.news_row()),
+                None => {
+                    // Deleted by now, or something the history leaves out. What was kept may only
+                    // be too old to have it.
+                    self.jump = from_disk.then_some(Jump::Comment(id));
+                    self.go_to_row(self.news_row());
+                }
             },
-            Some(Jump::News) => self.go_to_row(self.news_row()),
+            Some(Jump::News) => {
+                self.jump = from_disk.then_some(Jump::News);
+                let index = self.news_row();
+                // Going to the same news twice would undo any scrolling since then.
+                if !after_kept || self.rows.get(index).map(|row| row.id) != self.highlight {
+                    self.go_to_row(index);
+                }
+            }
             Some(Jump::End) => self.go_to_row(self.rows.len().saturating_sub(1)),
             Some(Jump::Default) => {
                 let said = self.rows.iter().skip(1).any(|row| row.text.is_some() || !row.inline.is_empty());
@@ -473,14 +595,14 @@ impl IssueView {
         if pushed {
             self.files_stale = true;
             if self.page != Page::Commits {
-                self.commits = None;
+                (self.commits, self.commits_load) = (None, None);
             }
         }
         if self.files.as_ref().is_some_and(Result::is_err) {
             self.files = None;
         }
         match self.page {
-            Page::Files if self.files.is_none() => self.load_files(cx),
+            Page::Files if self.files.is_none() && !self.files_coming => self.load_files(cx),
             Page::Commits if pushed || self.commits.is_none() => self.load_commits(cx),
             _ => self.rebuild_diff(cx),
         }
@@ -497,8 +619,12 @@ impl IssueView {
         if self.page == Page::Files {
             self.load_files(cx);
         } else {
-            self.files = None;
+            self.drop_files();
         }
+    }
+
+    fn drop_files(&mut self) {
+        (self.files, self.files_load, self.files_coming) = (None, None, false);
     }
 
     /// Whether the newest entry is on screen.
@@ -534,17 +660,29 @@ impl IssueView {
 
     fn turn_to(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
+        self.fetch(page, cx);
+        cx.notify();
+    }
+
+    /// What a page needs, unless it is there or on its way.
+    fn fetch(&mut self, page: Page, cx: &mut Context<Self>) {
         match page {
-            Page::Files if self.files.is_none() => self.load_files(cx),
-            Page::Commits if self.commits.is_none() => self.load_commits(cx),
+            Page::Files if !matches!(self.files, Some(Ok(_))) && !self.files_coming => {
+                self.files = None;
+                self.load_files(cx);
+            }
+            Page::Commits if !matches!(self.commits, Some(Ok(_))) && self.commits_load.is_none() => {
+                self.commits = None;
+                self.load_commits(cx);
+            }
             _ => {}
         }
-        cx.notify();
     }
 
     fn load_files(&mut self, cx: &mut Context<Self>) {
         let (client, repo, number) = (self.client.clone(), self.subject.repo.clone(), self.subject.number);
         let theme = theme::highlight_theme();
+        self.files_coming = true;
         let job = cx.background_executor().spawn(async move {
             let mut files = diff::parse(&client.diff(&repo, number)?);
             diff::shorten(&mut files);
@@ -553,6 +691,7 @@ impl IssueView {
         self.files_load = Some(cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
+                this.files_coming = false;
                 // What was opened or closed by hand stays that way after a push.
                 let before: HashMap<String, bool> = match &this.files {
                     Some(Ok(state)) => state
@@ -610,6 +749,7 @@ impl IssueView {
         self.commits_load = Some(cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
+                this.commits_load = None;
                 this.commits = Some(result.map_err(|error| format!("{error:#}").into()));
                 cx.notify();
             });
@@ -1112,8 +1252,13 @@ impl IssueView {
 
     fn pages(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let pull = self.details.as_ref()?.pull.as_ref()?;
-        let page = |id, label, count, page| {
+        let view = cx.weak_entity();
+        let page = |id: &'static str, label, count, page| {
+            let view = view.clone();
             text_tab(id, label, count, self.page == page)
+                .child(aim::target(id, move |_, cx| {
+                    let _ = view.update(cx, |view, cx| view.fetch(page, cx));
+                }))
                 .on_click(cx.listener(move |this, _, _, cx| this.turn_to(page, cx)))
         };
         let files = Some(pull.changed_files as usize);
@@ -2404,14 +2549,203 @@ fn describe(event: &Event, details: &Details) -> Option<(RowKind, String)> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::{differing, reviewers};
     use crate::api::Details;
+
+    /// Answers like a Forgejo with one issue, until it is told to be gone.
+    fn server(comments: Arc<Mutex<Option<Vec<i64>>>>) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut stream, comments) = (stream.unwrap(), comments.clone());
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut request = String::new();
+                    while !request.ends_with("\r\n\r\n") {
+                        if reader.read_line(&mut request).unwrap_or(0) == 0 {
+                            return;
+                        }
+                    }
+                    let ids = comments.lock().unwrap().clone();
+                    let path = request.split(' ').nth(1).unwrap();
+                    let (status, body) = match ids {
+                        None => (502, serde_json::json!({})),
+                        Some(_) if path.contains("/reactions") => (200, serde_json::json!([])),
+                        Some(ids) if path.contains("/timeline") => {
+                            let first = path.contains("page=1&");
+                            (200, ids.iter().filter(|_| first).map(|id| event(*id)).collect())
+                        }
+                        Some(ids) if path.contains("/issues/7") => (200, issue(ids.len())),
+                        Some(_) => (200, serde_json::json!({ "full_name": "o/r" })),
+                    };
+                    let body = body.to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                });
+            }
+        });
+        base
+    }
+
+    fn event(id: i64) -> serde_json::Value {
+        // Forgejo writes null where something is empty.
+        serde_json::json!({
+            "id": id, "type": "comment", "user": { "login": "ada" }, "body": format!("Text {id}"),
+            "created_at": "2026-12-28T00:00:00Z", "assets": null, "review_id": null, "label": null,
+            "old_title": null, "assignee": null, "ref_issue": null,
+        })
+    }
+
+    fn issue(comments: usize) -> serde_json::Value {
+        serde_json::json!({
+            "number": 7, "title": "Title", "body": "Body", "user": { "login": "me" }, "state": "open",
+            "comments": comments, "created_at": "2026-12-28T00:00:00Z", "labels": null,
+            "updated_at": "2026-12-28T00:00:00Z",
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_kept_conversation_is_there_at_once(cx: &mut gpui_kit::TestAppContext) {
+        use super::{IssueView, Jump};
+        use crate::api::{Client, Kind, Subject, Tokens};
+        use gpui_kit::*;
+
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let comments = Arc::new(Mutex::new(Some((1..=40).collect::<Vec<i64>>())));
+        let base = server(comments.clone());
+        let tokens = Tokens { access: "x".into(), refresh: String::new(), expires: None };
+        let client = Arc::new(Client::new(base.clone(), base, tokens));
+        let subject = Subject { repo: "o/r".into(), number: 7, kind: Kind::Issue, ..Default::default() };
+        let open = |me: &str, jump: Jump, cx: &mut TestAppContext| {
+            let (client, subject, me) = (client.clone(), subject.clone(), me.to_owned());
+            // How many rows there are before anything was asked of the server.
+            let at_once = std::rc::Rc::new(std::cell::Cell::new(0));
+            let count = at_once.clone();
+            let (view, window) = cx.add_window_view(move |window, cx| {
+                let view = IssueView::new(client, subject, me, jump, window, cx);
+                count.set(view.rows.len());
+                view
+            });
+            window.run_until_parked();
+            (view, window.window_handle(), at_once.get())
+        };
+        let rows = |view: &Entity<IssueView>, cx: &mut TestAppContext| {
+            view.read_with(cx, |view, _| view.rows.iter().map(|row| row.id).collect::<Vec<_>>())
+        };
+
+        let (view, _, at_once) = open("me", Jump::Default, cx);
+        assert_eq!((at_once, rows(&view, cx).len()), (0, 41), "the first time has to wait");
+
+        // Two new ones: the old ones are there at once, the new ones follow at the bottom.
+        *comments.lock().unwrap() = Some((1..=42).collect());
+        let (view, _, at_once) = open("me", Jump::Default, cx);
+        assert_eq!(at_once, 41);
+        assert_eq!(rows(&view, cx), (0..=42).collect::<Vec<_>>());
+
+        // A notification about a comment that was not there the last time.
+        *comments.lock().unwrap() = Some((1..=43).collect());
+        let (view, _, at_once) = open("me", Jump::Comment(43), cx);
+        assert_eq!(at_once, 43);
+        view.read_with(cx, |view, _| assert_eq!((view.highlight, view.jump), (Some(43), None)));
+        *comments.lock().unwrap() = Some((1..=44).collect());
+        let (view, _, _) = open("me", Jump::News, cx);
+        view.read_with(cx, |view, _| assert_eq!((view.highlight, view.jump), (Some(44), None)));
+
+        // Scrolling up before the server has answered is not undone by the answer.
+        for jump in [Jump::Default, Jump::News, Jump::Comment(44)] {
+            let (client, subject) = (client.clone(), subject.clone());
+            let (view, window) = cx.add_window_view(move |window, cx| {
+                let view = IssueView::new(client, subject, "me".into(), jump, window, cx);
+                view.list.scroll_to(ListOffset { item_ix: 5, offset_in_item: px(0.) });
+                view
+            });
+            window.run_until_parked();
+            view.read_with(window, |view, _| {
+                assert!(!view.from_disk);
+                assert_eq!(view.list.logical_scroll_top().item_ix, 5, "{jump:?}");
+            });
+        }
+
+        // Somebody else on this computer starts with nothing.
+        assert_eq!(open("mika", Jump::Default, cx).2, 0);
+
+        // Without a server the conversation is there, says so, and recovers by itself.
+        *comments.lock().unwrap() = None;
+        let (view, _, at_once) = open("me", Jump::Default, cx);
+        assert_eq!(at_once, 45);
+        view.read_with(cx, |view, _| assert!(view.error.is_some() && view.from_disk));
+        // One was deleted meanwhile.
+        *comments.lock().unwrap() = Some((2..=44).collect());
+        view.update(cx, |view, cx| view.watch(false, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.error.is_none() && !view.from_disk));
+        assert_eq!(rows(&view, cx), std::iter::once(0).chain(2..=44).collect::<Vec<_>>());
+
+        // Signing out leaves nothing, not even from a write that was already on its way.
+        let (place, details) =
+            view.read_with(cx, |view, _| (view.place.clone(), view.details.clone().unwrap()));
+        assert!(place.load().is_some_and(|kept| kept == details));
+        crate::history::forget();
+        place.save(&details);
+        assert!(place.load().is_none());
+    }
+
+    /// The mouse was there first: the click finds everything, and nothing is asked for twice.
+    #[gpui_kit::test]
+    fn what_was_got_ready_is_there_on_the_click(cx: &mut gpui_kit::TestAppContext) {
+        use super::{IssueView, Jump};
+        use crate::api::{Client, Kind, Subject, Tokens};
+
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let comments = Arc::new(Mutex::new(Some((1..=40).collect::<Vec<i64>>())));
+        let base = server(comments.clone());
+        let tokens = Tokens { access: "x".into(), refresh: String::new(), expires: None };
+        let client = Arc::new(Client::new(base.clone(), base, tokens));
+        let subject = Subject { repo: "o/ready".into(), number: 7, kind: Kind::Issue, ..Default::default() };
+        let (view, window) = cx
+            .add_window_view(move |window, cx| IssueView::prepare(client, subject, "me".into(), window, cx));
+        window.run_until_parked();
+        for _ in 0..10 {
+            window.executor().advance_clock(std::time::Duration::from_millis(10));
+            window.run_until_parked();
+        }
+        view.read_with(window, |view, _| {
+            assert!(view.asleep && view.rows.is_empty() && view.details.is_none());
+            assert_eq!(view.ahead.len(), 41, "every text is read already");
+            assert!(view.place.load().is_some(), "it is kept without ever being opened");
+        });
+
+        // One more arrives between the mouse and the click, and the click is about that one.
+        *comments.lock().unwrap() = Some((1..=41).collect());
+        let texts = view.read_with(window, |view, _| {
+            view.ahead.iter().map(|row| row.text.as_ref().unwrap().entity_id()).collect::<Vec<_>>()
+        });
+        view.update(window, |view, cx| {
+            view.wake(Jump::Comment(41), cx);
+            assert_eq!(view.rows.len(), 41, "at once");
+            let shown: Vec<_> = view.rows.iter().map(|row| row.text.as_ref().unwrap().entity_id()).collect();
+            assert!(shown == texts, "nothing is read a second time");
+        });
+        window.run_until_parked();
+        view.read_with(window, |view, _| {
+            assert_eq!((view.rows.len(), view.highlight, view.jump), (42, Some(41), None));
+            assert_eq!(view.list.item_count(), 42);
+        });
+    }
 
     #[gpui_kit::test]
     fn click_pending_thumbnail(cx: &mut gpui_kit::TestAppContext) {
         use super::PendingImage;
         use gpui_kit::*;
-        use std::sync::Arc;
         struct Thumbnail {
             image: PendingImage,
             opened: bool,

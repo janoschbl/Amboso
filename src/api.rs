@@ -33,7 +33,7 @@ fn null<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(d: D) -> Resul
     Ok(Option::deserialize(d)?.unwrap_or_default())
 }
 
-#[derive(Clone, Default, Deserialize, PartialEq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct User {
     pub login: String,
@@ -43,7 +43,7 @@ pub struct User {
     pub avatar_url: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, Debug)]
 pub enum Kind {
     #[default]
     Pull,
@@ -125,7 +125,7 @@ impl Spot {
     }
 }
 
-#[derive(Clone, Default, Deserialize, PartialEq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Repo {
     pub full_name: String,
@@ -148,7 +148,7 @@ pub struct Repo {
     pub permissions: Permissions,
 }
 
-#[derive(Clone, Default, Deserialize, PartialEq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Permissions {
     pub push: bool,
@@ -278,34 +278,34 @@ fn comment_anchor(url: &str) -> Option<i64> {
     url.rsplit_once("#issuecomment-")?.1.parse().ok()
 }
 
-#[derive(Clone, Default, Deserialize, PartialEq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Label {
     pub name: String,
     pub color: String,
 }
 
-#[derive(Clone, Default, Deserialize, PartialEq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct PullMeta {
     pub merged: bool,
     pub draft: bool,
 }
 
-#[derive(Clone, Default, Deserialize, PartialEq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct RepoMeta {
     pub full_name: String,
 }
 
-#[derive(Clone, Default, Deserialize, PartialEq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Attachment {
     pub name: String,
     pub browser_download_url: String,
 }
 
-#[derive(Clone, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Issue {
     pub number: u64,
     #[serde(default)]
@@ -350,7 +350,7 @@ impl Issue {
     }
 }
 
-#[derive(Clone, Default, Deserialize, PartialEq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Branch {
     #[serde(rename = "ref")]
@@ -359,7 +359,7 @@ pub struct Branch {
     pub sha: String,
 }
 
-#[derive(Clone, Default, Deserialize, PartialEq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Pull {
     pub mergeable: bool,
@@ -376,7 +376,7 @@ pub struct Pull {
     pub head: Branch,
 }
 
-#[derive(Clone, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Event {
     pub id: i64,
     #[serde(rename = "type", default)]
@@ -404,7 +404,7 @@ pub struct Event {
     pub ref_issue: Option<Issue>,
 }
 
-#[derive(Clone, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Review {
     pub id: i64,
     #[serde(default, deserialize_with = "null")]
@@ -417,7 +417,7 @@ pub struct Review {
     pub comments_count: u64,
 }
 
-#[derive(Clone, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct ReviewComment {
     pub id: i64,
     #[serde(default, deserialize_with = "null")]
@@ -462,7 +462,7 @@ pub struct Signature {
     pub date: DateTime<Utc>,
 }
 
-#[derive(Clone, Default, Deserialize, PartialEq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Check {
     pub context: String,
@@ -480,7 +480,7 @@ struct CombinedStatus {
 }
 
 /// Everything a pull request or issue tab needs, loaded together.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Details {
     pub issue: Issue,
     pub pull: Option<Pull>,
