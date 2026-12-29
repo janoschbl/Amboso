@@ -31,6 +31,7 @@ use crate::api::{
 use crate::history::Place;
 use crate::i18n::{ago, t};
 use crate::instance::{self, Errand};
+use crate::markdown::{IMAGE_LINK, Media, VIDEO_LINK, media_name};
 use crate::store::{self, Settings};
 use crate::theme::{self, c, p};
 use crate::{notify, notify::Announcement, t3};
@@ -231,6 +232,7 @@ pub struct Shell {
     tab_scroll: ScrollHandle,
     palette: Option<Palette>,
     viewer: Option<(Entity<Viewer>, Subscription)>,
+    looking_up: Option<Task<()>>,
     preferences: Option<(Entity<Preferences>, [Subscription; 2])>,
     clicked: UnboundedSender<Errand>,
     /// Asked for before the sign-in was through.
@@ -304,6 +306,7 @@ impl Shell {
             tab_scroll: ScrollHandle::new(),
             palette: None,
             viewer: None,
+            looking_up: None,
             preferences: None,
             clicked,
             errand: None,
@@ -445,6 +448,7 @@ impl Shell {
         self.lists_loading = false;
         self.live = None;
         self.viewer = None;
+        self.looking_up = None;
         self.preferences = None;
         self.palette = None;
         self.notifications.clear();
@@ -1223,17 +1227,29 @@ impl Shell {
     }
 
     pub fn open_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let embedded = url.strip_prefix(crate::markdown::IMAGE_LINK);
-        let src = embedded.unwrap_or(url);
-        if (src.starts_with("https://") || src.starts_with("http://"))
-            && (embedded.is_some()
-                || crate::markdown::image_name(src)
-                || matches!(self.active.and_then(|i| self.tabs[i].page.as_ref()),
-                    Some(Page::Issue(view)) if view.read(cx).image_attachment(src)))
-        {
-            let viewer = cx.new(|cx| Viewer::new(src, window, cx));
-            self.show_viewer(viewer, cx);
-            return;
+        let (embedded, src) = match (url.strip_prefix(IMAGE_LINK), url.strip_prefix(VIDEO_LINK)) {
+            (Some(src), _) => (Some(Media::Image), src),
+            (_, Some(src)) => (Some(Media::Video), src),
+            _ => (None, url),
+        };
+        if src.starts_with("https://") || src.starts_with("http://") {
+            let client = self.session.as_ref().map(|session| session.client.clone());
+            let page = self.active.and_then(|index| self.tabs[index].page.as_ref());
+            let media = embedded
+                .or_else(|| match page {
+                    Some(Page::Issue(view)) => view.read(cx).attached(src),
+                    _ => None,
+                })
+                .or_else(|| {
+                    media_name(src)
+                        .filter(|_| !client.as_ref().is_some_and(|client| client.is_file_page(src)))
+                });
+            if let Some(media) = media {
+                return self.view_media(media, src, window, cx);
+            }
+            if let Some(client) = client.filter(|client| client.is_attachment(src)) {
+                return self.look_up(client, src.to_owned(), window, cx);
+            }
         }
         let target = self.session.as_ref().and_then(|session| session.client.parse_link(url));
         match target {
@@ -1247,6 +1263,33 @@ impl Shell {
             }
             None => {}
         }
+    }
+
+    fn view_media(&mut self, media: Media, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let viewer = match (media, &self.session) {
+            (Media::Video, Some(session)) => {
+                let client = session.client.clone();
+                cx.new(|cx| Viewer::video(client, url, window, cx))
+            }
+            _ => cx.new(|cx| Viewer::new(url, window, cx)),
+        };
+        self.show_viewer(viewer, cx);
+    }
+
+    /// The server does not name the attachments of comments in a conversation, so it has to be asked
+    /// what this one is.
+    fn look_up(&mut self, client: Arc<Client>, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        let job = cx.background_executor().spawn({
+            let url = url.clone();
+            async move { client.media(&url) }
+        });
+        self.looking_up = Some(cx.spawn_in(window, async move |this, cx| {
+            let media = job.await;
+            let _ = this.update_in(cx, |this, window, cx| match media {
+                Ok(Some(media)) => this.view_media(media, &url, window, cx),
+                _ => cx.open_url(&url),
+            });
+        }));
     }
 
     fn url(&self, spot: &Spot) -> Option<String> {

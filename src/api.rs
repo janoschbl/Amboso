@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use ureq::http;
 
 use crate::i18n::t;
+use crate::markdown::Media;
+use crate::video::Part;
 use crate::{auth, markdown, store};
 
 const PAGE: usize = 50;
@@ -1123,15 +1125,64 @@ impl Client {
         (parts.len() == 4 || anchor.is_some()).then_some((subject, anchor))
     }
 
-    fn fetch_image(&self, url: &str) -> Result<Reply> {
+    /// The path of a link to this server.
+    fn own_path(&self, url: &str) -> Option<String> {
         let url = self.localize(url);
-        let ours = url.strip_prefix(&self.base).is_some_and(|rest| rest.starts_with('/'));
-        if !ours {
-            return send("GET", &url, &[], None);
-        }
-        let token = self.access_token(None)?;
-        send("GET", &url, &[("Authorization", &format!("Bearer {token}"))], None)
+        url.strip_prefix(&self.base).filter(|rest| rest.starts_with('/')).map(str::to_owned)
     }
+
+    /// Loads something a comment shows. Only our own server gets the token.
+    fn fetch(&self, url: &str, headers: &[(&str, &str)]) -> Result<Reply> {
+        let token;
+        let mut headers = headers.to_vec();
+        if self.own_path(url).is_some() {
+            token = format!("Bearer {}", self.access_token(None)?);
+            headers.push(("Authorization", &token));
+        }
+        send("GET", &self.localize(url), &headers, None)
+    }
+
+    /// The bytes of a file from `start` on, or all of them if the server knows no parts.
+    pub fn fetch_part(&self, url: &str, start: u64, length: u64) -> Result<Part> {
+        let range = format!("bytes={start}-{}", start + length.max(1) - 1);
+        let reply = check(self.fetch(url, &[("Range", &range)])?)?;
+        if reply.status != 206 {
+            return Ok(Part { start: 0, total: reply.body.len() as u64, bytes: reply.body });
+        }
+        let (start, total) = reply
+            .headers
+            .get("content-range")
+            .and_then(|value| content_range(value.to_str().ok()?))
+            .with_context(|| t("unerwartete Antwort", "unexpected answer"))?;
+        Ok(Part { start, total, bytes: reply.body })
+    }
+
+    /// Whether a link leads to an attachment on this server. Its address does not say what it is.
+    pub fn is_attachment(&self, url: &str) -> bool {
+        self.own_path(url).is_some_and(|path| path.contains("/attachments/"))
+    }
+
+    /// Whether a link leads to the page about a file in a repository, not to the file.
+    pub fn is_file_page(&self, url: &str) -> bool {
+        self.own_path(url).is_some_and(|path| path.split('/').nth(3) == Some("src"))
+    }
+
+    /// Asks the server what an attachment is.
+    pub fn media(&self, url: &str) -> Result<Option<Media>> {
+        let reply = check(self.fetch(url, &[("Range", "bytes=0-0")])?)?;
+        let kind = reply.headers.get("content-type").and_then(|kind| kind.to_str().ok()).unwrap_or_default();
+        Ok(match kind.split('/').next() {
+            Some("image") => Some(Media::Image),
+            Some("video") => Some(Media::Video),
+            _ => None,
+        })
+    }
+}
+
+/// First byte and size of the whole file in `bytes 0-99/1234`.
+fn content_range(value: &str) -> Option<(u64, u64)> {
+    let (range, total) = value.trim().strip_prefix("bytes ")?.split_once('/')?;
+    Some((range.split_once('-')?.0.trim().parse().ok()?, total.trim().parse().ok()?))
 }
 
 /// Runs `work` for every item, a few at a time, and keeps the order.
@@ -1211,7 +1262,7 @@ pub struct LineRef {
     pub old: u32,
 }
 
-/// Loads avatars and pictures in comments for GPUI. The token goes to our server only.
+/// Loads avatars, pictures and previews of videos in comments for GPUI. The token goes to our server only.
 pub struct ImageHttp(pub Mutex<Option<Arc<Client>>>);
 
 impl HttpClient for ImageHttp {
@@ -1232,7 +1283,14 @@ impl HttpClient for ImageHttp {
         let (sender, receiver) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
             let reply = match client {
-                Some(client) => client.fetch_image(&url),
+                Some(client) => match markdown::poster_source(&url).map(str::to_owned) {
+                    Some(video) => {
+                        let fetch = Arc::new(move |start, length| client.fetch_part(&video, start, length));
+                        let body = crate::video::poster(fetch);
+                        Ok(Reply { status: 200, headers: http::HeaderMap::new(), body })
+                    }
+                    None => client.fetch(&url, &[]),
+                },
                 None => self::send("GET", &url, &[], None),
             };
             let _ = sender.send(reply);
@@ -1258,6 +1316,22 @@ mod tests {
             "created_at": format!("2026-12-27T20:{:02}:00Z", id),
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn parts_of_a_file() {
+        assert_eq!(super::content_range("bytes 0-99/1234"), Some((0, 1234)));
+        assert_eq!(super::content_range("bytes 100-1233/1234"), Some((100, 1234)));
+        for other in ["bytes */1234", "bytes 0-99/*", "0-99/1234", ""] {
+            assert_eq!(super::content_range(other), None, "{other}");
+        }
+        let tokens = Tokens { access: "x".into(), refresh: String::new(), expires: None };
+        let client = Client::new("https://g".into(), "https://web".into(), tokens);
+        assert!(client.is_attachment("https://g/attachments/a"));
+        assert!(client.is_attachment("https://web/o/r/attachments/a"));
+        assert!(!client.is_attachment("https://g.evil/attachments/a"));
+        assert!(client.is_file_page("https://g/o/r/src/branch/main/a.mp4"));
+        assert!(!client.is_file_page("https://g/o/r/raw/branch/main/a.mp4"));
     }
 
     #[test]

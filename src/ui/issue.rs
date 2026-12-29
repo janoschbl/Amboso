@@ -25,7 +25,7 @@ use crate::api::{
 use crate::diff::{self, Change, File, FileChange};
 use crate::history::Place;
 use crate::i18n::{ago, t};
-use crate::markdown::{mention_ranges, mentions, prepare};
+use crate::markdown::{Media, media_name, mention_ranges, mentions, prepare};
 use crate::similar::{self, Similar};
 use crate::store::Review;
 use crate::theme::{self, MONO_FONT, c, ca, p};
@@ -507,14 +507,15 @@ impl IssueView {
     }
 
     /// Forgejo attachment URLs contain a UUID, so use the original file name.
-    pub fn image_attachment(&self, url: &str) -> bool {
-        let Some(details) = &self.details else { return false };
-        details.issue.assets.iter().chain(details.events.iter().flat_map(|event| &event.assets)).any(
-            |asset| {
-                crate::markdown::image_name(&asset.name)
-                    && self.client.localize(&asset.browser_download_url) == self.client.localize(url)
-            },
-        )
+    pub fn attached(&self, url: &str) -> Option<Media> {
+        let details = self.details.as_ref()?;
+        details
+            .issue
+            .assets
+            .iter()
+            .chain(details.events.iter().flat_map(|event| &event.assets))
+            .find(|asset| self.client.localize(&asset.browser_download_url) == self.client.localize(url))
+            .and_then(|asset| media_name(&asset.name))
     }
 
     pub fn loading(&self) -> bool {

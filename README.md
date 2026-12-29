@@ -103,6 +103,9 @@ Then start Amboso, enter your server and sign in through the browser.
   found only through comments are discovered during the slower repository scan.
 - Click a screenshot to open it. Scroll to zoom, drag to pan, and double-click to switch between
   fit and 2×. Click outside the image or press Esc to close it.
+- Videos show their first frame. Click it, or a link to a video, to play it in the same viewer.
+  Space pauses, the arrow keys skip 5 seconds, M mutes. This needs `libmpv`, which comes with
+  [mpv](https://mpv.io). Without it a button opens the video in the browser
 - `@` in a comment completes people, `@pr123` or `#123` pull requests, `@issue123` issues, and words
   from a title work too
 
@@ -193,6 +196,8 @@ cargo test
 - `AMBOSO_CONFIG_DIR=<path>` starts a separate instance with its own login
 - `AMBOSO_DIFF_REPO=<path> cargo test agrees_with` checks the diff parser against the history of
   another repository
+- `AMBOSO_VIDEOS=<folder> cargo test these_files -- --nocapture` plays every file in a folder and
+  prints how that went. With `AMBOSO_FUZZ=<seconds>`, `damaged_files` does it with broken copies
 - `scripts/seed.py` fills an empty test server
 
 </details>
