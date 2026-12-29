@@ -5,7 +5,16 @@ pub fn prepare(source: &str, base: &str, repo: &str) -> String {
     let mut out = String::with_capacity(source.len() + 64);
     let mut fence: Option<(char, usize)> = None;
     // Not `lines()`: it would drop the difference between a missing and a present last newline.
-    for line in source.replace("\r\n", "\n").split_inclusive('\n') {
+    let source = source.replace("\r\n", "\n");
+    let mut rest = source.as_str();
+    while !rest.is_empty() {
+        let mut line = &rest[..rest.find('\n').map_or(rest.len(), |end| end + 1)];
+        if fence.is_none()
+            && let Some(end) = open_video(line, rest)
+        {
+            line = &rest[..end];
+        }
+        rest = &rest[line.len()..];
         let trimmed = line.trim_start_matches([' ', '>']);
         let mark = trimmed.chars().next().filter(|mark| matches!(mark, '`' | '~'));
         let run = mark.map_or(0, |mark| trimmed.chars().take_while(|c| *c == mark).count());
@@ -56,14 +65,93 @@ pub fn mention_ranges(text: &str, login: &str) -> Vec<std::ops::Range<usize>> {
 // the dimensions Forgejo authors use for side-by-side screenshots.
 pub const IMAGE_LINK: &str = "amboso-image:";
 
-pub fn image_name(name: &str) -> bool {
+/// The same for videos. In their place stands a picture, whose address says which video to take
+/// it from.
+pub const VIDEO_LINK: &str = "amboso-video:";
+const POSTER: &str = "amboso-poster+";
+
+/// The video behind the address of a preview picture.
+pub fn poster_source(url: &str) -> Option<&str> {
+    url.strip_prefix(POSTER)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Media {
+    Image,
+    Video,
+}
+
+/// What a file is, going by its name.
+pub fn media_name(name: &str) -> Option<Media> {
     let path = name.split(['?', '#']).next().unwrap_or_default();
-    path.rsplit_once('.').is_some_and(|(_, ext)| {
-        matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "avif"
-        )
-    })
+    match path.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "avif" => Some(Media::Image),
+        "mp4" | "m4v" | "webm" | "mov" | "mkv" | "ogv" | "avi" => Some(Media::Video),
+        _ => None,
+    }
+}
+
+pub fn image_name(name: &str) -> bool {
+    media_name(name) == Some(Media::Image)
+}
+
+fn video_name(name: &str) -> bool {
+    media_name(name) == Some(Media::Video)
+}
+
+fn find_ignoring_case(text: &str, what: &str) -> Option<usize> {
+    text.as_bytes().windows(what.len()).position(|part| part.eq_ignore_ascii_case(what.as_bytes()))
+}
+
+const VIDEO_END: &str = "</video>";
+
+/// A video may be written over several lines. Where the last of them ends in `rest`, which starts
+/// with `line`.
+fn open_video(line: &str, rest: &str) -> Option<usize> {
+    let start = find_ignoring_case(line, "<video")?;
+    if line[..start].contains('`') || line.starts_with("    ") || line.starts_with('\t') {
+        return None;
+    }
+    let end = start + find_ignoring_case(&rest[start..], VIDEO_END)?;
+    // Without its own end it would swallow everything up to the next video.
+    let next = find_ignoring_case(&rest[start + 1..], "<video").map(|next| start + 1 + next);
+    if end < line.len() || next.is_some_and(|next| next < end) {
+        return None;
+    }
+    Some(rest[end..].find('\n').map_or(rest.len(), |newline| end + newline + 1))
+}
+
+/// Where the `src` of an HTML tag is.
+fn source_attribute(tag: &str) -> Option<std::ops::Range<usize>> {
+    static SRC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)\ssrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))"#).unwrap()
+    });
+    SRC.captures(tag)?.iter().skip(1).flatten().next().map(|found| found.range())
+}
+
+/// A `<video>` at the start of `text` as a picture that opens it, and the length of the original.
+fn video(text: &str, base: &str, linked: bool) -> Option<(String, usize)> {
+    static WIDTH: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"(?i)\swidth\s*=\s*["']?(\d+(?:px|%)?)"#).unwrap());
+    let name = text.get(..6).filter(|name| name.eq_ignore_ascii_case("<video"))?;
+    if !text[name.len()..].starts_with(|c: char| c.is_whitespace() || c == '>') {
+        return None;
+    }
+    let tag = &text[..=text.find('>')?];
+    let next = find_ignoring_case(&text[1..], "<video").map_or(text.len(), |next| next + 1);
+    let end = find_ignoring_case(&text[..next], VIDEO_END).map_or(tag.len(), |end| end + VIDEO_END.len());
+    // The address is in the tag itself or in the first `<source>` in it.
+    let range = source_attribute(tag).or_else(|| {
+        let start = tag.len() + find_ignoring_case(text.get(tag.len()..end)?, "<source")?;
+        let length = text[start..end].find('>')? + 1;
+        let range = source_attribute(&text[start..start + length])?;
+        Some(start + range.start..start + range.end)
+    })?;
+    let url = image_url(&text[range], base)?;
+    let width = WIDTH.captures(tag).map_or(String::new(), |found| format!(" width=\"{}\"", &found[1]));
+    let picture = format!("<img src=\"{POSTER}{url}\" alt=\"Video\"{width}>");
+    let out = if linked { picture } else { format!("[{picture}](<{VIDEO_LINK}{url}>)") };
+    Some((out, end))
 }
 
 fn image_url(target: &str, base: &str) -> Option<String> {
@@ -99,23 +187,24 @@ fn inline(line: &str, base: &str, repo: &str, out: &mut String, linked: bool) {
                 continue;
             }
             b'<' => {
+                if let Some((picture, length)) = video(rest, base, linked) {
+                    out.push_str(&picture);
+                    at += length;
+                    continue;
+                }
                 // An autolink or an HTML tag.
                 if let Some(end) = rest.find('>') {
                     let tag = &rest[..=end];
-                    static SRC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-                        regex::Regex::new(r#"(?i)\ssrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))"#).unwrap()
-                    });
                     if tag.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("<img"))
-                        && let Some(attrs) = SRC.captures(tag)
-                        && let Some(src) = attrs.iter().skip(1).flatten().next()
-                        && let Some(url) = image_url(src.as_str(), base)
+                        && let Some(src) = source_attribute(tag)
+                        && let Some(url) = image_url(&tag[src.clone()], base)
                     {
                         if !linked {
                             out.push('[');
                         }
-                        out.push_str(&tag[..src.start()]);
+                        out.push_str(&tag[..src.start]);
                         out.push_str(&url);
-                        out.push_str(&tag[src.end()..]);
+                        out.push_str(&tag[src.end..]);
                         if !linked {
                             out.push_str(&format!("](<{IMAGE_LINK}{url}>)"));
                         }
@@ -131,9 +220,14 @@ fn inline(line: &str, base: &str, repo: &str, out: &mut String, linked: bool) {
                     && let Some(path) = target.split_whitespace().next()
                     && let Some(url) = image_url(path.trim_matches(['<', '>']), base)
                 {
+                    let (link, poster) = if video_name(&url) || video_name(label) {
+                        (VIDEO_LINK, POSTER)
+                    } else {
+                        (IMAGE_LINK, "")
+                    };
                     out.push_str(&format!(
-                        "[![{label}]({})](<{IMAGE_LINK}{url}>)",
-                        target.replacen(path, &url, 1)
+                        "[![{label}]({})](<{link}{url}>)",
+                        target.replacen(path, &format!("{poster}{url}"), 1)
                     ));
                     at += end + 1;
                     continue;
@@ -291,6 +385,90 @@ mod tests {
             run("<img src='/attachments/a'>"),
             "[<img src='https://g/attachments/a'>](<amboso-image:https://g/attachments/a>)"
         );
+    }
+
+    #[test]
+    fn videos_get_a_picture_that_opens_them() {
+        let shown = |url: &str, width: &str| {
+            format!("[<img src=\"amboso-poster+{url}\" alt=\"Video\"{width}>](<amboso-video:{url}>)")
+        };
+        let a = shown("https://g/attachments/a", "");
+        let wide = shown("https://g/attachments/a", " width=\"800\"");
+        for (source, expected) in [
+            ("<video src=\"https://g/attachments/a\" controls muted></video>", a.clone()),
+            ("<video src=\"/attachments/a\" controls muted width=\"800\"></video>\n", format!("{wide}\n")),
+            ("<VIDEO controls SRC='/attachments/a' WIDTH=800></VIDEO>", wide),
+            ("<video src=/attachments/a>", a.clone()),
+            ("| <video src=\"/attachments/a\"></video> | #2 |", format!("| {a} | [#2](https://g/o/r/issues/2) |")),
+            ("<video src=\"/attachments/a\"></video><video src=\"/attachments/a\"></video>", format!("{a}{a}")),
+            (
+                "x\n<video controls>\n  <source src=\"/attachments/a\" type=\"video/mp4\">\n\n  No #1\n</video>\n#2",
+                format!("x\n{a}\n[#2](https://g/o/r/issues/2)"),
+            ),
+            ("<video\n  src=\"/attachments/a\"\n  controls\n></video>\r\nä", format!("{a}\nä")),
+            // One without its end does not take the next one with it.
+            (
+                "<video src=\"/attachments/a\">\ntext\n<video src=\"/attachments/a\"></video>",
+                format!("{a}\ntext\n{a}"),
+            ),
+            (
+                "![demo](/files/x.mp4)",
+                "[![demo](amboso-poster+https://g/files/x.mp4)](<amboso-video:https://g/files/x.mp4>)".into(),
+            ),
+            (
+                "![demo.webm](/attachments/a)",
+                "[![demo.webm](amboso-poster+https://g/attachments/a)](<amboso-video:https://g/attachments/a>)".into(),
+            ),
+        ] {
+            assert_eq!(run(source), expected, "{source}");
+        }
+        for source in [
+            "`<video src=\"/a\"></video>`",
+            "```\n<video src=\"/a\"></video>\n```",
+            "```\n<video>\n#1\n</video>\n```",
+            "    <video src=\"/a\"></video>",
+            "<video controls></video>",
+            "<video src=\"file:///etc/passwd\"></video>",
+            "<videos src=\"/a\">",
+            "<video",
+            "<video ä",
+            "<video src=\"/a\"",
+        ] {
+            assert_eq!(run(source), source, "{source}");
+        }
+        assert_eq!(super::poster_source("amboso-poster+https://g/a"), Some("https://g/a"));
+        assert_eq!(super::poster_source("https://g/a"), None);
+    }
+
+    #[test]
+    fn broken_video_tags_never_panic() {
+        let parts = [
+            "<video",
+            " src=\"/a\"",
+            " src=",
+            ">",
+            "</video>",
+            "<source",
+            "\n",
+            "`",
+            "ä",
+            "\"",
+            "'",
+            " width=9",
+            "![",
+            "](",
+            ")",
+            "x.mp4",
+        ];
+        let mut state = 11_u64;
+        for _ in 0..200_000 {
+            let mut text = String::new();
+            for _ in 0..9 {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                text.push_str(parts[(state >> 33) as usize % parts.len()]);
+            }
+            run(&text);
+        }
     }
 
     #[test]

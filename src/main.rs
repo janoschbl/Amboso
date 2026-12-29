@@ -16,6 +16,7 @@ mod store;
 mod t3;
 mod theme;
 mod ui;
+mod video;
 
 use std::sync::{Arc, Mutex};
 
