@@ -98,12 +98,21 @@ enum RowKind {
     Note { icon: &'static str, color: u32 },
 }
 
+/// A pull request, issue or commit that a line in the history is about.
+#[derive(Clone, PartialEq, Debug)]
+struct Link {
+    label: String,
+    url: String,
+}
+
 struct Row {
     id: i64,
     kind: RowKind,
     user: User,
     /// What the user did, after the name.
     action: String,
+    /// What it was about, after the action.
+    links: Vec<Link>,
     time: chrono::DateTime<chrono::Utc>,
     text: Option<Entity<TextViewState>>,
     source: String,
@@ -127,6 +136,7 @@ impl Row {
 struct Look {
     id: i64,
     action: String,
+    links: Vec<Link>,
     source: String,
     inline: Vec<(i64, String)>,
 }
@@ -136,6 +146,7 @@ impl Row {
         Look {
             id: self.id,
             action: self.action.clone(),
+            links: self.links.clone(),
             source: self.source.clone(),
             inline: self.inline.iter().map(|one| (one.comment.id, one.comment.body.clone())).collect(),
         }
@@ -1500,6 +1511,19 @@ impl IssueView {
             .when(!row.action.is_empty(), |this| {
                 this.child(div().text_color(c(p().text_muted)).child(row.action.clone()))
             })
+            .children(row.links.iter().enumerate().map(|(nth, link)| {
+                let url = SharedString::from(link.url.clone());
+                div()
+                    .id(("link", nth))
+                    .max_w_full()
+                    .text_color(c(p().accent_text))
+                    .cursor_pointer()
+                    .hover(|style| style.underline())
+                    .child(link.label.clone())
+                    .on_click(move |_, window, cx| {
+                        window.dispatch_action(Box::new(super::OpenLink(url.clone())), cx)
+                    })
+            }))
             .child(time)
             .when(row.mention, |this| this.child(mention_mark()));
         let left = match row.kind {
@@ -2661,6 +2685,7 @@ fn build_rows(
         kind: RowKind::Speech,
         user: issue.user.clone(),
         action: t("hat das geöffnet", "opened this").into(),
+        links: Vec::new(),
         time: issue.created_at,
         text: text(0, description, cx),
         source: description.to_owned(),
@@ -2692,6 +2717,7 @@ fn build_rows(
             kind,
             user: event.user.clone(),
             action,
+            links: links(event, details, &client.base, repo),
             time: event.created_at,
             text: if shows_text { text(event.id, &event.body, cx) } else { None },
             source: event.body.clone(),
@@ -2799,12 +2825,7 @@ fn describe(event: &Event, details: &Details) -> Option<(RowKind, String)> {
             note("git-commit", quiet, t("hat das in einem Commit erwähnt", "mentioned this in a commit"))
         }
         "issue_ref" | "pull_ref" | "comment_ref" => {
-            let place = event
-                .ref_issue
-                .as_ref()
-                .map(|issue| format!(" {}#{} {}", issue.repository.full_name, issue.number, issue.title))
-                .unwrap_or_default();
-            note("link-external", quiet, &format!("{}{place}", t("hat das erwähnt in", "mentioned this in")))
+            note("link-external", quiet, t("hat das erwähnt in", "mentioned this in"))
         }
         "milestone" => note("tag", quiet, t("hat den Meilenstein geändert", "changed the milestone")),
         // The code comments themselves are shown inside their review.
@@ -2812,6 +2833,80 @@ fn describe(event: &Event, details: &Details) -> Option<(RowKind, String)> {
         // Something newer than this app: better a plain name than a hole in the history.
         other => note("dot-fill", quiet, &other.replace('_', " ")),
     }
+}
+
+/// More commits than this in one push are a link to all of them.
+const MOST_COMMITS: usize = 8;
+
+/// Where a line in the history leads to. Pull requests and issues open here, commits in the browser.
+fn links(event: &Event, details: &Details, base: &str, repo: &str) -> Vec<Link> {
+    let short = |sha: &str| sha.chars().take(8).collect::<String>();
+    let commit = |sha: &str| Link { label: short(sha), url: format!("{base}/{repo}/commit/{sha}") };
+    match event.kind.as_str() {
+        "pull_push" => {
+            let push: serde_json::Value = serde_json::from_str(&event.body).unwrap_or_default();
+            let shas: Vec<&str> =
+                push["commit_ids"].as_array().into_iter().flatten().filter_map(|sha| sha.as_str()).collect();
+            if push["is_force_push"].as_bool() == Some(true) {
+                // The branch before and after.
+                let [old, new] = shas[..] else { return Vec::new() };
+                return vec![Link {
+                    label: format!("{} → {}", short(old), short(new)),
+                    url: format!("{base}/{repo}/compare/{old}..{new}"),
+                }];
+            }
+            let mut links: Vec<Link> = shas.iter().take(MOST_COMMITS).map(|sha| commit(sha)).collect();
+            if shas.len() > MOST_COMMITS {
+                links.push(Link {
+                    label: format!("+{}", shas.len() - MOST_COMMITS),
+                    url: format!("{base}/{repo}/pulls/{}/commits", details.issue.number),
+                });
+            }
+            links
+        }
+        "merge_pull" => details
+            .pull
+            .iter()
+            .filter(|pull| !pull.merge_commit_sha.is_empty())
+            .map(|pull| commit(&pull.merge_commit_sha))
+            .collect(),
+        "commit_ref" => commit_link(&event.body, base).into_iter().collect(),
+        "issue_ref" | "pull_ref" | "comment_ref" => event
+            .ref_issue
+            .iter()
+            .map(|issue| {
+                let subject = issue.subject(repo);
+                let anchor = event.ref_comment.as_ref().filter(|comment| comment.id > 0);
+                let anchor = anchor.map(|comment| format!("#issuecomment-{}", comment.id));
+                Link {
+                    label: format!("{}#{} {}", subject.repo, subject.number, subject.title),
+                    url: format!("{base}/{}{}", subject.path(), anchor.unwrap_or_default()),
+                }
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The server names a commit as `<a href="/owner/name/commit/sha">Its title</a>`.
+fn commit_link(html: &str, base: &str) -> Option<Link> {
+    let (path, rest) = html.split_once("href=\"")?.1.split_once('"')?;
+    let title = rest.split_once('>')?.1.rsplit_once("</a>")?.0;
+    // The path may start with the folder the server runs in, which `base` has as well.
+    let mut parts = path.rsplit('/');
+    let (sha, section, name, owner) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    if section != "commit" || sha.is_empty() || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let title = title
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&#34;", "\"")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
+    let label = if title.trim().is_empty() { sha.chars().take(8).collect() } else { title };
+    Some(Link { label, url: format!("{base}/{owner}/{name}/commit/{sha}") })
 }
 
 #[cfg(test)]
@@ -2876,6 +2971,61 @@ mod tests {
             "comments": comments, "created_at": "2026-12-28T00:00:00Z", "labels": null,
             "updated_at": "2026-12-28T00:00:00Z",
         })
+    }
+
+    #[test]
+    fn the_history_leads_to_what_it_names() {
+        use super::links;
+        let base = "https://git.test/sub";
+        let details: Details = serde_json::from_value(serde_json::json!({
+            "issue": issue(0), "pull": { "merge_commit_sha": "abcdef0123" }, "events": [], "reviews": [],
+            "review_comments": [], "checks": [], "repo": { "full_name": "o/r" },
+        }))
+        .unwrap();
+        let of = |kind: &str, more: serde_json::Value| {
+            let mut json = event(1);
+            json["type"] = kind.into();
+            json.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let links = links(&serde_json::from_value(json).unwrap(), &details, base, "o/r");
+            links.into_iter().map(|link| (link.label, link.url)).collect::<Vec<_>>()
+        };
+        let one = |label: &str, path: &str| vec![(label.to_owned(), format!("{base}/{path}"))];
+        let push = |force: bool, count: usize| {
+            let shas: Vec<String> = (0..count).map(|n| format!("{n:040x}").chars().rev().collect()).collect();
+            serde_json::json!({ "body": serde_json::json!({
+                "is_force_push": force, "commit_ids": shas }).to_string() })
+        };
+        let (a, b) = (format!("0{}", "0".repeat(39)), format!("1{}", "0".repeat(39)));
+        assert_eq!(of("pull_push", push(false, 1)), one("00000000", &format!("o/r/commit/{a}")));
+        assert_eq!(of("pull_push", push(false, 8)).len(), 8);
+        let many = of("pull_push", push(false, 30));
+        assert_eq!((many.len(), &many[8..]), (9, &one("+22", "o/r/pulls/7/commits")[..]));
+        assert_eq!(
+            of("pull_push", push(true, 2)),
+            one("00000000 → 10000000", &format!("o/r/compare/{a}..{b}"))
+        );
+        for broken in ["", "{}", r#"{"commit_ids":null}"#, r#"{"is_force_push":true,"commit_ids":[]}"#] {
+            assert!(of("pull_push", serde_json::json!({ "body": broken })).is_empty());
+        }
+        assert_eq!(of("merge_pull", serde_json::json!({})), one("abcdef01", "o/r/commit/abcdef0123"));
+
+        // Another repository, on a server in a folder.
+        let body = "<a href=\"/sub/x/y/commit/ab12\">Fix &#39;a&#39; &amp;lt; &lt;b&gt;</a>";
+        let found = of("commit_ref", serde_json::json!({ "body": body }));
+        assert_eq!(found, one("Fix 'a' &lt; <b>", "x/y/commit/ab12"));
+        for broken in ["", "Text", "<a href=\"/x/y/src/ab12\">T</a>", "<a href=\"javascript:x\">T</a>"] {
+            assert!(of("commit_ref", serde_json::json!({ "body": broken })).is_empty());
+        }
+
+        let mut target = issue(0);
+        target["repository"] = serde_json::json!({ "full_name": "x/y" });
+        let named = serde_json::json!({ "ref_issue": target });
+        assert_eq!(of("issue_ref", named), one("x/y#7 Title", "x/y/issues/7"));
+        target["pull_request"] = serde_json::json!({ "merged": false });
+        let named = serde_json::json!({ "ref_issue": target, "ref_comment": { "id": 5 } });
+        assert_eq!(of("comment_ref", named), one("x/y#7 Title", "x/y/pulls/7#issuecomment-5"));
+        // Something this account may not see.
+        assert!(of("pull_ref", serde_json::json!({ "ref_issue": null, "ref_comment": null })).is_empty());
     }
 
     #[gpui_kit::test]

@@ -92,6 +92,8 @@ Then start Amboso, enter your server and sign in through the browser.
 <summary><b>Pull requests and issues</b></summary>
 
 - Conversation, commits, checks and files with syntax colours
+- Pushes, merges and mentions in the history are links. Pull requests and issues open in a tab, at
+  the comment that is meant, and commits in the browser
 - Changes that repeat an earlier one word for word, or the same rename, are hidden with a link to
   show them. Anything else that needs no review can be hidden by hand. It stays hidden until that
   code changes, and code with an open comment is always shown. The settings (gear at the top) have

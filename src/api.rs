@@ -367,6 +367,8 @@ pub struct Pull {
     pub mergeable: bool,
     pub merged: bool,
     #[serde(deserialize_with = "null")]
+    pub merge_commit_sha: String,
+    #[serde(deserialize_with = "null")]
     pub additions: u64,
     #[serde(deserialize_with = "null")]
     pub deletions: u64,
@@ -404,6 +406,14 @@ pub struct Event {
     pub removed_assignee: bool,
     #[serde(default)]
     pub ref_issue: Option<Issue>,
+    /// The comment in `ref_issue` that mentions this.
+    #[serde(default)]
+    pub ref_comment: Option<RefComment>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct RefComment {
+    pub id: i64,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
