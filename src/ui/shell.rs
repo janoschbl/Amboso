@@ -14,7 +14,7 @@ use gpui_kit::component::{TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::issue::{IssueEvent, IssueView, Jump};
+use super::issue::{Drafts, IssueEvent, IssueView, Jump};
 use super::login::{LoginEvent, LoginView, account_label};
 use super::repo::RepoView;
 use super::settings::{Changed, Preferences};
@@ -186,12 +186,32 @@ struct Session {
 
 struct Palette {
     input: Entity<InputState>,
-    selected: usize,
+    /// The one picked with the arrow keys. The first one without that.
+    chosen: Option<Subject>,
+    /// What the server found last. While it searches that is for the words before these.
     found: Vec<Issue>,
     scroll: ScrollHandle,
-    search: Option<Task<()>>,
+    search: Search,
     before: Option<FocusHandle>,
     _events: Subscription,
+}
+
+impl Palette {
+    /// Where the chosen one is now. New results may have come in above it.
+    fn at(&self, items: &[Subject]) -> usize {
+        let chosen = self.chosen.as_ref();
+        chosen.and_then(|chosen| items.iter().position(|item| item.same(chosen))).unwrap_or_default()
+    }
+}
+
+enum Search {
+    /// Too few letters to ask the server.
+    Idle,
+    Running {
+        _task: Task<()>,
+    },
+    Done,
+    Failed(SharedString),
 }
 
 /// Getting the stored login ready.
@@ -206,6 +226,44 @@ enum Resume {
     Unreadable(SharedString),
 }
 
+/// What lies on top of everything else. One at a time, and none when something else is to be seen.
+enum Cover {
+    None,
+    Palette(Palette),
+    /// Asks the server whether a link leads to something for the viewer.
+    LookingUp {
+        _task: Task<()>,
+    },
+    Viewer {
+        view: Entity<Viewer>,
+        _events: Subscription,
+    },
+    Settings {
+        view: Entity<Preferences>,
+        _events: [Subscription; 2],
+    },
+}
+
+impl Cover {
+    fn palette(&self) -> Option<&Palette> {
+        if let Self::Palette(palette) = self { Some(palette) } else { None }
+    }
+
+    fn palette_mut(&mut self) -> Option<&mut Palette> {
+        if let Self::Palette(palette) = self { Some(palette) } else { None }
+    }
+}
+
+/// Reading the lists of the side bar.
+enum Lists {
+    Idle,
+    /// `again`: something changed since this one was started.
+    Loading {
+        _task: Task<()>,
+        again: bool,
+    },
+}
+
 pub struct Shell {
     images: Arc<ImageHttp>,
     settings: Settings,
@@ -214,7 +272,6 @@ pub struct Shell {
     /// The accounts that were open since the start. Each has one client for good, so that two never
     /// spend the same one-time refresh token.
     clients: HashMap<String, Arc<Client>>,
-    /// Gets the stored login ready, again and again while there is no connection.
     resume: Resume,
     section: Section,
     notifications: Vec<Notification>,
@@ -232,6 +289,8 @@ pub struct Shell {
     pulls: Option<Groups>,
     issues: Option<Groups>,
     repos: Option<Vec<Repo>>,
+    /// Why the last try to read the lists went wrong. Those that were read before stay.
+    lists_error: Option<SharedString>,
     offline: Option<SharedString>,
     tabs: Vec<Tab>,
     active: Option<usize>,
@@ -242,21 +301,26 @@ pub struct Shell {
     /// The ones that were looked at for that, as they were then.
     looked_at: HashSet<String>,
     tab_scroll: ScrollHandle,
-    palette: Option<Palette>,
-    viewer: Option<(Entity<Viewer>, Subscription)>,
-    looking_up: Option<Task<()>>,
-    preferences: Option<(Entity<Preferences>, [Subscription; 2])>,
+    cover: Cover,
+    /// Closed while something was on its way from them. They stay until the answer is there, so that
+    /// nothing is sent twice and no error gets lost.
+    sending: Vec<(Entity<IssueView>, Subscription)>,
     clicked: UnboundedSender<Errand>,
     /// Asked for before the sign-in was through.
-    errand: Option<Errand>,
+    errands: Vec<Errand>,
     /// One line at the bottom of the window, and whether it is an error.
     notice: Option<(SharedString, bool)>,
     notice_end: Option<Task<()>>,
     /// Pull requests on their way to T3 Code. A second click must not start a second agent.
     handing_over: Vec<Spot>,
     poll: Option<Task<()>>,
-    lists: Option<Task<()>>,
-    lists_loading: bool,
+    polls_started: u64,
+    /// The newest poll that has answered. An older one that answers after it knows less.
+    newest_poll: u64,
+    /// Marked as read here, as they were then. A poll may have been on its way already, and the
+    /// server needs a moment.
+    marked: HashMap<i64, String>,
+    lists: Lists,
     live_lists: Option<Task<()>>,
     commented: Arc<Vec<Issue>>,
     live: Option<Task<()>>,
@@ -308,6 +372,7 @@ impl Shell {
             pulls: None,
             issues: None,
             repos: None,
+            lists_error: None,
             offline: None,
             tabs: Vec::new(),
             active: None,
@@ -316,18 +381,18 @@ impl Shell {
             ahead: None,
             looked_at: HashSet::new(),
             tab_scroll: ScrollHandle::new(),
-            palette: None,
-            viewer: None,
-            looking_up: None,
-            preferences: None,
+            cover: Cover::None,
+            sending: Vec::new(),
             clicked,
-            errand: None,
+            errands: Vec::new(),
             notice: None,
             notice_end: None,
             handing_over: Vec::new(),
             poll: None,
-            lists: None,
-            lists_loading: false,
+            polls_started: 0,
+            newest_poll: 0,
+            marked: HashMap::new(),
+            lists: Lists::Idle,
             live_lists: None,
             commented: Arc::default(),
             live: None,
@@ -409,7 +474,7 @@ impl Shell {
     /// `error` says why the open account has to sign in again. Without one it is still good, and is
     /// offered next to the others.
     fn show_login(&mut self, error: Option<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
-        self.end_session();
+        self.end_session(window, cx);
         let key = self.settings.key.clone();
         let ended = error.is_some();
         if let Some(key) = key.as_ref().filter(|_| ended) {
@@ -446,7 +511,7 @@ impl Shell {
         if open && self.session.is_some() || !open && !self.settings.switch(key) {
             return;
         }
-        self.end_session();
+        self.end_session(window, cx);
         self.login = None;
         self.settings.save();
         self.resume(window, cx);
@@ -458,29 +523,29 @@ impl Shell {
         self.session.as_ref().is_some_and(|session| Arc::ptr_eq(&session.client, client))
     }
 
-    fn end_session(&mut self) {
+    fn end_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for tab in std::mem::take(&mut self.tabs) {
+            self.keep_draft(tab, window, cx);
+        }
         self.session = None;
         self.resume = Resume::No;
         self.ready.clear();
         self.spin = None;
         *self.images.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.poll = None;
-        self.lists = None;
+        self.lists = Lists::Idle;
+        self.lists_error = None;
+        self.marked.clear();
         self.live_lists = None;
         self.commented = Arc::default();
-        self.lists_loading = false;
         self.live = None;
-        self.viewer = None;
-        self.looking_up = None;
-        self.preferences = None;
-        self.palette = None;
+        self.cover = Cover::None;
         self.notifications.clear();
         self.previews.clear();
         self.waiting.clear();
         self.talks = Arc::default();
         self.offline = None;
         (self.read, self.pulls, self.issues, self.repos) = (None, None, None, None);
-        self.tabs.clear();
         self.closed.clear();
         self.ahead = None;
         self.looked_at.clear();
@@ -509,12 +574,11 @@ impl Shell {
         }
         self.focus.focus(window, cx);
         self.save();
-        // One for somebody else was given up when this account was chosen instead.
-        let errand = self.errand.take().filter(|errand| {
-            errand.account.is_empty() || Some(&errand.account) == self.settings.key.as_ref()
-        });
-        if let Some(errand) = errand {
-            self.run_errand(errand, window, cx);
+        // Those for somebody else were given up when this account was chosen instead.
+        for errand in std::mem::take(&mut self.errands) {
+            if errand.account.is_empty() || Some(&errand.account) == self.settings.key.as_ref() {
+                self.run_errand(errand, window, cx);
+            }
         }
         self.load_lists(cx);
         self.live = Some(cx.spawn(async move |this, cx| {
@@ -534,8 +598,8 @@ impl Shell {
                 let Ok(Some(job)) = this.update(cx, |this, cx| this.fetch_notifications(cx)) else {
                     return;
                 };
-                let (result, recent) = job.await;
-                if this.update_in(cx, |this, window, cx| this.polled(result, recent, window, cx)).is_err() {
+                let fetched = job.await;
+                if this.update_in(cx, |this, window, cx| this.polled(fetched, window, cx)).is_err() {
                     return;
                 }
                 cx.background_executor().timer(POLL).await;
@@ -658,7 +722,7 @@ impl Shell {
                 cx.background_executor().timer(TURN).await;
                 let again = this.update(cx, |this, cx| {
                     let page = this.active.and_then(|index| this.tabs[index].page.as_ref());
-                    let busy = this.lists_loading
+                    let busy = matches!(this.lists, Lists::Loading { .. })
                         || match page {
                             Some(Page::Issue(view)) => view.read(cx).loading(),
                             Some(Page::Repo(view)) => view.read(cx).loading(),
@@ -686,23 +750,27 @@ impl Shell {
         self.settings.save();
     }
 
+    /// Something the user wanted did not work. Whether the server is there at all is for the polls
+    /// to say.
     fn failed(&mut self, error: &anyhow::Error, window: &mut Window, cx: &mut Context<Self>) {
         if error.is::<SignedOut>() {
             self.show_login(Some(error.to_string().into()), window, cx);
         } else {
-            self.offline = Some(format!("{error:#}").into());
+            let what = t("Als gelesen markieren ging nicht.", "Marking as read failed.");
+            self.say(format!("{what} {error:#}"), true, cx);
         }
-        cx.notify();
     }
 
     /// The unread ones, and the newest of all kinds when the inbox shows the read ones too.
-    fn fetch_notifications(&self, cx: &mut Context<Self>) -> Option<Task<Fetched>> {
+    fn fetch_notifications(&mut self, cx: &mut Context<Self>) -> Option<Task<Fetched>> {
         let client = self.session.as_ref()?.client.clone();
         let read_too = !self.settings.unread_only;
+        self.polls_started += 1;
+        let number = self.polls_started;
         Some(cx.background_executor().spawn(async move {
             let unread = client.notifications(false);
             let recent = read_too.then(|| client.notifications(true).ok()).flatten();
-            (unread, recent)
+            Fetched { number, unread, recent }
         }))
     }
 
@@ -710,26 +778,31 @@ impl Shell {
         let Some(job) = self.fetch_notifications(cx) else { return };
         let Some(client) = self.session.as_ref().map(|session| session.client.clone()) else { return };
         cx.spawn_in(window, async move |this, cx| {
-            let (result, recent) = job.await;
+            let fetched = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.is_open(&client) {
-                    this.polled(result, recent, window, cx);
+                    this.polled(fetched, window, cx);
                 }
             });
         })
         .detach();
     }
 
-    fn polled(
-        &mut self,
-        result: anyhow::Result<Vec<Notification>>,
-        recent: Option<Vec<Notification>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let list = match result {
+    fn polled(&mut self, fetched: Fetched, window: &mut Window, cx: &mut Context<Self>) {
+        let Fetched { number, unread, mut recent } = fetched;
+        if number < self.newest_poll {
+            return;
+        }
+        self.newest_poll = number;
+        let mut list = match unread {
             Ok(list) => list,
-            Err(error) => return self.failed(&error, window, cx),
+            Err(error) if error.is::<SignedOut>() => {
+                return self.show_login(Some(error.to_string().into()), window, cx);
+            }
+            Err(error) => {
+                self.offline = Some(format!("{error:#}").into());
+                return cx.notify();
+            }
         };
         self.offline = None;
         let stamps: HashMap<i64, String> = list.iter().map(|item| (item.id, item.stamp())).collect();
@@ -746,6 +819,7 @@ impl Shell {
             self.settings.seen = Some(stamps);
             self.settings.save();
         }
+        keep_marked(&mut self.marked, &mut list, recent.iter_mut().flatten());
         self.notifications = list;
         if let Some(recent) = recent {
             self.read = Some(merged(&self.notifications, recent));
@@ -846,7 +920,7 @@ impl Shell {
         .detach();
     }
 
-    fn issue_groups(client: &Client) -> Option<Groups> {
+    fn issue_groups(client: &Client) -> anyhow::Result<Groups> {
         std::thread::scope(|scope| {
             let search = |filter: &'static str| scope.spawn(move || client.search(Kind::Issue, filter));
             [
@@ -855,7 +929,10 @@ impl Shell {
                 (t("Du wurdest erwähnt", "You were mentioned"), search("mentioned")),
             ]
             .into_iter()
-            .map(|(title, job)| Some((title, job.join().ok()?.ok()?)))
+            .map(|(title, job)| {
+                let issues = job.join().unwrap_or_else(|_| Err(anyhow::anyhow!("{title}")))?;
+                Ok((title, issues))
+            })
             .collect()
         })
     }
@@ -879,7 +956,8 @@ impl Shell {
     // Only search the visible section on the three-second clock. Reuse the last
     // repository scan for conversations that Forgejo cannot search by participant.
     fn refresh_section(&mut self, cx: &mut Context<Self>) {
-        if self.live_lists.is_some() || self.lists_loading || self.section == Section::Inbox {
+        let loading = matches!(self.lists, Lists::Loading { .. });
+        if self.live_lists.is_some() || loading || self.section == Section::Inbox {
             return;
         }
         let Some(session) = &self.session else { return };
@@ -887,17 +965,23 @@ impl Shell {
         let (client, me, talks) = (session.client.clone(), session.me.login.clone(), self.talks.clone());
         let commented = self.commented.clone();
         let job = cx.background_executor().spawn(async move {
-            match section {
-                Section::Pulls => (client.pulls(&me, &commented, &talks).ok(), None, None),
-                Section::Issues => (None, Self::issue_groups(&client), None),
-                Section::Repos => (None, None, client.repos().ok()),
+            let mut error = None;
+            let (pulls, issues, repos) = match section {
+                Section::Pulls => (read(client.pulls(&me, &commented, &talks), &mut error), None, None),
+                Section::Issues => (None, read(Self::issue_groups(&client), &mut error), None),
+                Section::Repos => (None, None, read(client.repos(), &mut error)),
                 Section::Inbox => unreachable!(),
-            }
+            };
+            (pulls, issues, repos, error)
         });
         self.live_lists = Some(cx.spawn(async move |this, cx| {
-            let (pulls, issues, repos) = job.await;
+            let (pulls, issues, repos, error) = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.live_lists = None;
+                if this.lists_error != error {
+                    this.lists_error = error;
+                    cx.notify();
+                }
                 let changed = pulls.is_some_and(|pulls| this.set_pulls(pulls));
                 if changed
                     || issues.is_some() && issues != this.issues
@@ -916,23 +1000,34 @@ impl Shell {
     }
 
     fn load_lists(&mut self, cx: &mut Context<Self>) {
+        // Starting over with every change would never come to an end on a slow server.
+        if let Lists::Loading { again, .. } = &mut self.lists {
+            *again = true;
+            return;
+        }
         let Some(session) = &self.session else { return };
         let (client, me, talks) = (session.client.clone(), session.me.login.clone(), self.talks.clone());
         self.live_lists = None;
         let job = cx.background_executor().spawn(async move {
             std::thread::scope(|scope| {
+                let mut error = None;
                 let issues = scope.spawn(|| Self::issue_groups(&client));
-                let repos = client.repos().ok();
+                let repos = read(client.repos(), &mut error);
                 let commented = repos.as_deref().map(|repos| client.comment_candidates(repos));
-                let pulls = commented.as_deref().and_then(|items| client.pulls(&me, items, &talks).ok());
-                (pulls, issues.join().ok().flatten(), repos)
+                let pulls =
+                    commented.as_deref().and_then(|items| read(client.pulls(&me, items, &talks), &mut error));
+                let issues = issues.join().ok().and_then(|issues| read(issues, &mut error));
+                (pulls, issues, repos, error)
             })
         });
-        self.lists_loading = true;
-        self.lists = Some(cx.spawn(async move |this, cx| {
-            let (pulls, issues, repos) = job.await;
+        let task = cx.spawn(async move |this, cx| {
+            let (pulls, issues, repos, error) = job.await;
             let _ = this.update(cx, |this, cx| {
-                this.lists_loading = false;
+                let done = std::mem::replace(&mut this.lists, Lists::Idle);
+                if matches!(done, Lists::Loading { again: true, .. }) {
+                    this.load_lists(cx);
+                }
+                this.lists_error = error;
                 if let Some(pulls) = pulls {
                     this.set_pulls(pulls);
                 }
@@ -946,7 +1041,8 @@ impl Shell {
                 this.keep_listed(cx);
                 cx.notify();
             });
-        }));
+        });
+        self.lists = Lists::Loading { _task: task, again: false };
     }
 
     /// What a click on a notification or a second start of the app asked for.
@@ -956,8 +1052,7 @@ impl Shell {
         }
         // It would take the place of a login that arrives in a moment. `start` goes on with it.
         if self.login.as_ref().is_some_and(|(login, _)| login.read(cx).is_storing()) {
-            self.errand = Some(errand);
-            return;
+            return self.errands.push(errand);
         }
         let accounts = self.settings.accounts();
         // A link from outside does not say whose it is. The open account comes first.
@@ -971,7 +1066,7 @@ impl Shell {
             && self.settings.key.as_ref() != Some(&key)
         {
             if accounts.iter().any(|account| account.key == key) {
-                self.errand = Some(Errand { account: key.clone(), ..errand });
+                self.errands.push(Errand { account: key.clone(), ..errand });
                 self.switch(&key, window, cx);
             } else if errand.link != instance::INBOX {
                 // Signed out since. The number of the notification means nothing to anybody else.
@@ -980,7 +1075,7 @@ impl Shell {
             return;
         }
         if self.session.is_none() {
-            self.errand = Some(errand);
+            self.errands.push(errand);
             // Only the page for adding an account is in the way.
             if let Some(key) = self.settings.key.clone().filter(|key| self.clients.contains_key(key)) {
                 self.switch(&key, window, cx);
@@ -988,7 +1083,9 @@ impl Shell {
             return;
         }
         if errand.link == instance::INBOX {
+            self.cover = Cover::None;
             self.section = Section::Inbox;
+            self.focus.focus(window, cx);
             cx.notify();
             return;
         }
@@ -1042,6 +1139,9 @@ impl Shell {
         for item in self.read.iter_mut().flatten().filter(|item| item.id == id) {
             item.unread = false;
         }
+        for item in self.notifications.iter().filter(|item| item.id == id) {
+            self.marked.insert(id, item.stamp());
+        }
         self.notifications.retain(|item| item.id != id);
         let asked = client.clone();
         let job = cx.background_executor().spawn(async move { asked.mark_read(id) });
@@ -1049,7 +1149,9 @@ impl Shell {
             if let Err(error) = job.await {
                 let _ = this.update_in(cx, |this, window, cx| {
                     if this.is_open(&client) {
+                        this.marked.remove(&id);
                         this.failed(&error, window, cx);
+                        this.poll_now(window, cx);
                     }
                 });
             }
@@ -1080,7 +1182,6 @@ impl Shell {
     }
 
     pub fn open(&mut self, subject: Subject, jump: Jump, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette = None;
         // A repository tab was only the way here. The pull request takes its place.
         let way = self.active.filter(|index| {
             let from = &self.tabs[*index].subject;
@@ -1103,6 +1204,7 @@ impl Shell {
     }
 
     fn activate(&mut self, index: usize, mut jump: Jump, window: &mut Window, cx: &mut Context<Self>) {
+        self.cover = Cover::None;
         // News in a tab: go there, and they count as read, however the tab was reached.
         let news = self.tabs.get(index).and_then(|tab| {
             let same = |item: &&Notification| item.target().is_some_and(|target| target.same(&tab.subject));
@@ -1124,11 +1226,19 @@ impl Shell {
             let (client, subject, me) =
                 (session.client.clone(), tab.subject.clone(), session.me.login.clone());
             let ready = self.ready.iter().position(|ready| ready.subject.same(&subject));
-            if let Some(ready) = ready.map(|index| self.ready.remove(index)) {
+            let sending = self.sending.iter().position(|(view, _)| view.read(cx).is_for(&client, &subject));
+            if let Some((view, _)) = sending.map(|index| self.sending.remove(index)) {
+                tab._events = Some(cx.subscribe_in(&view, window, Self::issue_event));
+                view.update(cx, |view, cx| view.jump_to(jump, cx));
+                tab.page = Some(Page::Issue(view));
+            } else if let Some(ready) = ready.map(|index| self.ready.remove(index)) {
                 match &ready.page {
                     Page::Issue(view) => {
                         tab._events = Some(cx.subscribe_in(view, window, Self::issue_event));
-                        view.update(cx, |view, cx| view.wake(jump, cx));
+                        view.update(cx, |view, cx| {
+                            view.wake(jump, cx);
+                            view.restore_draft(window, cx);
+                        });
                     }
                     Page::Repo(view) if ready.since.elapsed() > LIVE => {
                         view.update(cx, |view, cx| view.refresh(cx));
@@ -1139,7 +1249,11 @@ impl Shell {
             } else if subject.number == 0 {
                 tab.page = Some(Page::Repo(cx.new(|cx| RepoView::new(client, subject.repo, cx))));
             } else {
-                let view = cx.new(|cx| IssueView::new(client, subject, me, jump, window, cx));
+                let view = cx.new(|cx| {
+                    let mut view = IssueView::new(client, subject, me, jump, window, cx);
+                    view.restore_draft(window, cx);
+                    view
+                });
                 tab._events = Some(cx.subscribe_in(&view, window, Self::issue_event));
                 tab.page = Some(Page::Issue(view));
             }
@@ -1180,14 +1294,38 @@ impl Shell {
             }
             IssueEvent::SignedOut => self.show_login(Some(SignedOut.to_string().into()), window, cx),
             IssueEvent::Changed => self.load_lists(cx),
+            IssueEvent::Answered => {}
         }
+    }
+
+    /// The tab is gone. What was written in it and not sent is there when it is opened again.
+    fn keep_draft(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        let Tab { subject, page: Some(Page::Issue(view)), .. } = tab else { return };
+        if !view.read(cx).sends() {
+            return view.update(cx, |view, cx| view.keep_draft(cx));
+        }
+        let events = cx.subscribe_in(&view, window, move |this, view, event, _, cx| match event {
+            IssueEvent::Changed => this.load_lists(cx),
+            IssueEvent::Answered => {
+                this.sending.retain(|(other, _)| other != view);
+                view.update(cx, |view, cx| view.keep_draft(cx));
+                if let Some(error) = view.read(cx).send_error() {
+                    this.say(format!("{}#{}: {error}", subject.repo, subject.number), true, cx);
+                }
+            }
+            _ => {}
+        });
+        self.sending.push((view, events));
     }
 
     fn close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
             return;
         }
-        self.closed.push(self.tabs.remove(index).subject);
+        self.cover = Cover::None;
+        let tab = self.tabs.remove(index);
+        self.closed.push(tab.subject.clone());
+        self.keep_draft(tab, window, cx);
         self.active = match self.active {
             Some(active) if active > index => Some(active - 1),
             Some(active) if active == index => {
@@ -1214,22 +1352,25 @@ impl Shell {
 
     fn show_viewer(&mut self, viewer: Entity<Viewer>, cx: &mut Context<Self>) {
         let events = cx.subscribe(&viewer, |this, _, _: &DismissEvent, cx| {
-            this.viewer = None;
+            this.cover = Cover::None;
             cx.notify();
         });
-        self.viewer = Some((viewer, events));
+        self.cover = Cover::Viewer { view: viewer, _events: events };
         cx.notify();
     }
 
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((preferences, _)) = &self.preferences {
+        if let Cover::Settings { view: preferences, .. } = &self.cover {
             return preferences.clone().update(cx, |preferences, cx| preferences.close(window, cx));
         }
         if self.session.is_none() {
             return;
         }
-        if self.palette.is_some() {
-            self.toggle_palette(window, cx);
+        // Gives the focus back first, so that the settings can do the same later.
+        match self.cover {
+            Cover::Palette(_) => self.toggle_palette(window, cx),
+            Cover::Viewer { .. } => self.focus.focus(window, cx),
+            _ => {}
         }
         let review = self.settings.review;
         let preferences = cx.new(|cx| Preferences::new(review, window, cx));
@@ -1246,11 +1387,11 @@ impl Shell {
                 }
             }),
             cx.subscribe(&preferences, |this, _, _: &DismissEvent, cx| {
-                this.preferences = None;
+                this.cover = Cover::None;
                 cx.notify();
             }),
         ];
-        self.preferences = Some((preferences, events));
+        self.cover = Cover::Settings { view: preferences, _events: events };
         cx.notify();
     }
 
@@ -1311,13 +1452,18 @@ impl Shell {
             let url = url.clone();
             async move { client.media(&url) }
         });
-        self.looking_up = Some(cx.spawn_in(window, async move |this, cx| {
-            let media = job.await;
-            let _ = this.update_in(cx, |this, window, cx| match media {
-                Ok(Some(media)) => this.view_media(media, &url, window, cx),
-                _ => cx.open_url(&url),
-            });
-        }));
+        self.cover = Cover::LookingUp {
+            _task: cx.spawn_in(window, async move |this, cx| {
+                let media = job.await;
+                let _ = this.update_in(cx, |this, window, cx| match media {
+                    Ok(Some(media)) => this.view_media(media, &url, window, cx),
+                    _ => {
+                        this.cover = Cover::None;
+                        cx.open_url(&url)
+                    }
+                });
+            }),
+        };
     }
 
     fn url(&self, spot: &Spot) -> Option<String> {
@@ -1536,8 +1682,10 @@ impl Shell {
 
     /// Only the open account. The next one takes its place, if there is one.
     fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.end_session();
+        self.end_session(window, cx);
         if let Some(key) = self.settings.key.clone() {
+            Drafts::forget(&key, cx);
+            self.sending.retain(|(view, _)| view.read(cx).account() != key);
             store::delete_tokens(&key);
             crate::history::forget(&key);
             self.clients.remove(&key);
@@ -1573,11 +1721,15 @@ impl Shell {
     }
 
     fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(palette) = self.palette.take() {
-            palette.before.unwrap_or_else(|| self.focus.clone()).focus(window, cx);
-            return;
-        }
-        let before = window.focused(cx);
+        let covered = match std::mem::replace(&mut self.cover, Cover::None) {
+            Cover::Palette(palette) => {
+                return palette.before.unwrap_or_else(|| self.focus.clone()).focus(window, cx);
+            }
+            Cover::None | Cover::LookingUp { .. } => false,
+            Cover::Viewer { .. } | Cover::Settings { .. } => true,
+        };
+        // What had the focus in the viewer or the settings is gone now.
+        let before = window.focused(cx).filter(|_| !covered);
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t(
                 "PRs, Issues und Repos suchen",
@@ -1589,21 +1741,22 @@ impl Shell {
             cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => this.palette_search(cx),
                 InputEvent::PressEnter { .. } => {
-                    let Some(selected) = this.palette.as_ref().map(|palette| palette.selected) else {
+                    let items = this.palette_items(cx);
+                    let Some(at) = this.cover.palette().map(|palette| palette.at(&items)) else {
                         return;
                     };
-                    if let Some(subject) = this.palette_items(cx).into_iter().nth(selected) {
+                    if let Some(subject) = items.into_iter().nth(at) {
                         this.pick(subject, window, cx);
                     }
                 }
                 _ => {}
             });
-        self.palette = Some(Palette {
+        self.cover = Cover::Palette(Palette {
             input,
-            selected: 0,
+            chosen: None,
             found: Vec::new(),
             scroll: ScrollHandle::new(),
-            search: None,
+            search: Search::Idle,
             before,
             _events,
         });
@@ -1611,7 +1764,7 @@ impl Shell {
 
     /// The address in the search field, if somebody pasted one of this server.
     fn pasted_link(&self, cx: &App) -> Option<(Subject, Option<i64>)> {
-        let text = self.palette.as_ref()?.input.read(cx).value();
+        let text = self.cover.palette()?.input.read(cx).value();
         self.session.as_ref()?.client.parse_link(text.trim())
     }
 
@@ -1623,48 +1776,57 @@ impl Shell {
     fn palette_step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
         let items = self.palette_items(cx);
         let count = items.len();
-        if let Some(palette) = &mut self.palette
+        if let Some(palette) = self.cover.palette_mut()
             && count > 0
         {
-            palette.selected = (palette.selected as isize + by).rem_euclid(count as isize) as usize;
-            palette.scroll.scroll_to_item(palette.selected);
-            let next = &items[palette.selected];
+            let at = (palette.at(&items) as isize + by).rem_euclid(count as isize) as usize;
+            palette.scroll.scroll_to_item(at);
+            let next = &items[at];
+            palette.chosen = Some(next.clone());
             self.prepare(next, window, cx);
         }
     }
 
     fn palette_search(&mut self, cx: &mut Context<Self>) {
-        let (Some(palette), Some(session)) = (&mut self.palette, &self.session) else { return };
-        palette.selected = 0;
+        let (Some(palette), Some(session)) = (self.cover.palette_mut(), &self.session) else { return };
+        palette.chosen = None;
         let text = palette.input.read(cx).value().trim().to_owned();
         cx.notify();
         if text.chars().count() < 2 {
             palette.found.clear();
-            palette.search = None;
+            palette.search = Search::Idle;
             return;
         }
         let client = session.client.clone();
-        palette.search = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(220)).await;
-            let result = cx.background_executor().spawn(async move { client.search_text(&text) }).await;
-            let _ = this.update(cx, |this, cx| {
-                if let (Some(palette), Ok(found)) = (&mut this.palette, result) {
-                    palette.found = found;
+        palette.search = Search::Running {
+            _task: cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(220)).await;
+                let result = cx.background_executor().spawn(async move { client.search_text(&text) }).await;
+                let _ = this.update(cx, |this, cx| {
+                    let Some(palette) = this.cover.palette_mut() else { return };
+                    (palette.found, palette.search) = match result {
+                        Ok(found) => (found, Search::Done),
+                        Err(error) => (Vec::new(), Search::Failed(format!("{error:#}").into())),
+                    };
                     cx.notify();
-                }
-            });
-        }));
+                });
+            }),
+        };
     }
 
     /// What is already known comes first, then what the server found.
     fn palette_items(&self, cx: &App) -> Vec<Subject> {
-        let Some(palette) = &self.palette else { return Vec::new() };
+        let Some(palette) = self.cover.palette() else { return Vec::new() };
         if let Some((mut subject, _)) = self.pasted_link(cx) {
             subject.title = subject.path();
             return vec![subject];
         }
         let query = palette.input.read(cx).value().to_lowercase();
         let words: Vec<&str> = query.split_whitespace().collect();
+        let fits = |subject: &Subject| {
+            let text = format!("{} #{} {}", subject.repo, subject.number, subject.title).to_lowercase();
+            words.iter().all(|word| text.contains(word))
+        };
         let groups = self.pulls.iter().chain(&self.issues).flatten();
         let known = self
             .tabs
@@ -1673,12 +1835,13 @@ impl Shell {
             .chain(self.notifications.iter().filter_map(Notification::target))
             .chain(groups.flat_map(|(_, issues)| issues.iter().map(|issue| issue.subject(""))))
             .chain(self.repos.iter().flatten().map(repo_subject))
-            .filter(|subject| {
-                let text = format!("{} #{} {}", subject.repo, subject.number, subject.title).to_lowercase();
-                words.iter().all(|word| text.contains(word))
-            });
+            .filter(fits);
+        // Until the answer is there, those for the words before only count if they fit these too.
+        let old = matches!(palette.search, Search::Running { .. });
+        let found =
+            palette.found.iter().map(|issue| issue.subject("")).filter(|subject| !old || fits(subject));
         let mut items: Vec<Subject> = Vec::new();
-        for subject in known.chain(palette.found.iter().map(|issue| issue.subject(""))) {
+        for subject in known.chain(found) {
             if !items.iter().any(|item| item.same(&subject)) {
                 items.push(subject);
             }
@@ -1890,10 +2053,10 @@ impl Shell {
         let is_current = |subject: &Subject| current.as_ref().is_some_and(|current| current.same(subject));
         let body: Vec<AnyElement> = match self.section {
             Section::Inbox => Vec::new(),
-            Section::Pulls => groups(self.pulls.as_ref(), me, &is_current),
-            Section::Issues => groups(self.issues.as_ref(), me, &is_current),
+            Section::Pulls => groups(self.pulls.as_ref(), &self.lists_error, me, &is_current),
+            Section::Issues => groups(self.issues.as_ref(), &self.lists_error, me, &is_current),
             Section::Repos => match &self.repos {
-                None => vec![empty(t("Lädt…", "Loading…")).into_any_element()],
+                None => vec![list_placeholder(&self.lists_error)],
                 Some(repos) if repos.is_empty() => {
                     vec![
                         empty(t("Du hast noch keine Repositorys.", "You have no repositories yet."))
@@ -2391,7 +2554,7 @@ impl Shell {
 
     fn palette_view(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let items = self.palette_items(cx);
-        let none = items.is_empty();
+        let (none, at) = (items.is_empty(), palette.at(&items));
         div()
             .absolute()
             .inset_0()
@@ -2434,11 +2597,15 @@ impl Shell {
                             .overflow_y_scroll()
                             .track_scroll(&palette.scroll)
                             .when(none, |this| {
-                                this.child(empty(if palette.search.is_some() && palette.found.is_empty() {
-                                    t("Nichts gefunden.", "Nothing found.")
-                                } else {
-                                    t("Tippe, um zu suchen.", "Type to search.")
-                                }))
+                                this.children(
+                                    match palette.search {
+                                        Search::Idle => Some(t("Tippe, um zu suchen.", "Type to search.")),
+                                        Search::Running { .. } => Some(t("Sucht…", "Searching…")),
+                                        Search::Done => Some(t("Nichts gefunden.", "Nothing found.")),
+                                        Search::Failed(_) => None,
+                                    }
+                                    .map(empty),
+                                )
                             })
                             .children(items.into_iter().enumerate().map(|(index, subject)| {
                                 let place = match subject.number {
@@ -2455,7 +2622,7 @@ impl Shell {
                                     .gap(px(10.))
                                     .rounded(px(6.))
                                     .cursor_pointer()
-                                    .when(index == palette.selected, |this| this.bg(c(p().popup_hover)))
+                                    .when(index == at, |this| this.bg(c(p().popup_hover)))
                                     .hover(|style| style.bg(c(p().popup_hover)))
                                     .child(aim::subject(&subject))
                                     .child(subject_icon(&subject))
@@ -2464,7 +2631,12 @@ impl Shell {
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.pick(subject.clone(), window, cx);
                                     }))
-                            })),
+                            }))
+                            // Below what is known without the server.
+                            .children(match &palette.search {
+                                Search::Failed(error) => Some(error_line(error.clone()).p(px(10.))),
+                                _ => None,
+                            }),
                     ),
             )
     }
@@ -2529,7 +2701,26 @@ fn repo_subject(repo: &Repo) -> Subject {
     Subject { repo: repo.full_name.clone(), title: repo.full_name.clone(), ..Subject::default() }
 }
 
-type Fetched = (anyhow::Result<Vec<Notification>>, Option<Vec<Notification>>);
+struct Fetched {
+    /// Which poll it was, counted from the start of the app.
+    number: u64,
+    unread: anyhow::Result<Vec<Notification>>,
+    recent: Option<Vec<Notification>>,
+}
+
+/// Hides what was marked as read here and still comes back as unread, because the server had not
+/// heard of it yet. Once it has, or if there is something newer in the same place, the server is right.
+fn keep_marked<'a>(
+    marked: &mut HashMap<i64, String>,
+    unread: &mut Vec<Notification>,
+    recent: impl Iterator<Item = &'a mut Notification>,
+) {
+    marked.retain(|id, stamp| unread.iter().any(|item| item.id == *id && item.stamp() == *stamp));
+    unread.retain(|item| !marked.contains_key(&item.id));
+    for item in recent.filter(|item| marked.contains_key(&item.id)) {
+        item.unread = false;
+    }
+}
 
 /// All unread ones, and the read ones among the newest, newest first. `recent` may be a moment
 /// older or newer than `unread`, so what it calls unread does not count.
@@ -2572,10 +2763,28 @@ fn announcement(client: &Client, item: &Notification, preview: Option<&Preview>)
     Announcement { click, title: format!("{what}: {place}"), body }
 }
 
-fn groups(groups: Option<&Groups>, me: &str, is_current: &dyn Fn(&Subject) -> bool) -> Vec<AnyElement> {
-    let Some(groups) = groups else {
-        return vec![empty(t("Lädt…", "Loading…")).into_any_element()];
-    };
+/// The value, or the first thing that went wrong.
+fn read<T>(result: anyhow::Result<T>, error: &mut Option<SharedString>) -> Option<T> {
+    result.map_err(|why| error.get_or_insert_with(|| format!("{why:#}").into()).clone()).ok()
+}
+
+/// In place of a list that was never read.
+fn list_placeholder(error: &Option<SharedString>) -> AnyElement {
+    match error {
+        Some(error) => error_line(format!("{} {error}", t("Laden ging nicht.", "Loading failed.")))
+            .px(px(10.))
+            .into_any_element(),
+        None => empty(t("Lädt…", "Loading…")).into_any_element(),
+    }
+}
+
+fn groups(
+    groups: Option<&Groups>,
+    error: &Option<SharedString>,
+    me: &str,
+    is_current: &dyn Fn(&Subject) -> bool,
+) -> Vec<AnyElement> {
+    let Some(groups) = groups else { return vec![list_placeholder(error)] };
     if groups.iter().all(|(_, issues)| issues.is_empty()) {
         return vec![empty(t("Gerade ist nichts offen.", "Nothing is open right now.")).into_any_element()];
     }
@@ -2735,11 +2944,8 @@ impl Render for Shell {
                     .child(self.side_edge(cx))
                     .child(self.main(cx)),
             )
-            .children(
-                (self.palette.is_some() || self.preferences.is_some() || self.viewer.is_some())
-                    .then(aim::cover),
-            )
-            .children(self.palette.as_ref().map(|palette| self.palette_view(palette, cx)))
+            .children((!matches!(self.cover, Cover::None | Cover::LookingUp { .. })).then(aim::cover))
+            .children(self.cover.palette().map(|palette| self.palette_view(palette, cx)))
             .children(self.notice.clone().map(|(text, error)| {
                 div().absolute().bottom(px(76.)).left_0().right_0().flex().justify_center().child(
                     div()
@@ -2760,15 +2966,18 @@ impl Render for Shell {
                         })),
                 )
             }))
-            .children(self.preferences.as_ref().map(|(preferences, _)| preferences.clone()))
-            .children(self.viewer.as_ref().map(|(viewer, _)| viewer.clone()))
+            .map(|this| match &self.cover {
+                Cover::Settings { view: preferences, .. } => this.child(preferences.clone()),
+                Cover::Viewer { view: viewer, .. } => this.child(viewer.clone()),
+                _ => this,
+            })
             .child(aim::watch())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Notification, Preview, announcement, merged};
+    use super::{Notification, Preview, announcement, keep_marked, merged};
     use crate::api::{Client, Kind, Tokens, User};
 
     fn item(id: i64, minute: u32, unread: bool, kind: &str) -> Notification {
@@ -2806,35 +3015,318 @@ mod tests {
         let ids: Vec<(i64, bool)> = merged(&unread, recent).iter().map(|i| (i.id, i.unread)).collect();
         assert_eq!(ids, [(1, true), (3, false), (2, true)]);
     }
+
+    #[test]
+    fn a_late_poll_does_not_bring_back_what_was_read() {
+        let (old, newer) = (item(1, 10, true, "Pull"), item(1, 20, true, "Pull"));
+        let mut marked = std::collections::HashMap::from([(1, old.stamp())]);
+        // Asked before the click, answered after it.
+        let (mut unread, mut recent) = (vec![old.clone(), item(2, 5, true, "Pull")], vec![old.clone()]);
+        keep_marked(&mut marked, &mut unread, recent.iter_mut());
+        assert_eq!(unread.iter().map(|item| item.id).collect::<Vec<_>>(), [2]);
+        assert!(!recent[0].unread && marked.len() == 1);
+        // Somebody wrote again.
+        let mut unread = vec![newer];
+        keep_marked(&mut marked, &mut unread, [].iter_mut());
+        assert_eq!((unread.len(), marked.len()), (1, 0));
+        // Marked as unread somewhere else, after the server had heard of it.
+        marked.insert(1, old.stamp());
+        keep_marked(&mut marked, &mut Vec::new(), [].iter_mut());
+        let mut unread = vec![old];
+        keep_marked(&mut marked, &mut unread, [].iter_mut());
+        assert_eq!(unread.len(), 1);
+    }
 }
 
 #[cfg(test)]
 mod states {
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-    use gpui_kit::TestAppContext;
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 
-    use super::{Errand, Shell};
-    use crate::api::{Client, Tokens, User};
+    use super::super::issue::states::{Answer, Log, add_picture, comment, edit, field, posts, server};
+    use super::{
+        Cover, Errand, Fetched, IssueView, Jump, Lists, Notification, Page, Search, Section, Settings, Shell,
+    };
+    use crate::api::{Client, Kind, Subject, Tokens, User};
     use crate::images::ImageHttp;
+
+    /// They share one settings file.
+    static ONE: Mutex<()> = Mutex::new(());
+
+    struct Test<'a> {
+        shell: Entity<Shell>,
+        cx: &'a mut VisualTestContext,
+        log: Log,
+        _one: MutexGuard<'static, ()>,
+    }
+
+    fn start(cx: &mut TestAppContext, answer: Arc<Answer>) -> Test<'_> {
+        let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+        Settings::default().save();
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let log = Log::default();
+        let base = server(log.clone(), answer);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (clicked, errands) = futures::channel::mpsc::unbounded();
+            Shell::new(Arc::new(ImageHttp(Mutex::new(None))), (clicked, errands), window, cx)
+        });
+        let tokens = Tokens { access: "x".into(), refresh: String::new(), expires: None };
+        let client = Arc::new(Client::new(base.clone(), base, tokens).with_key("me".into(), 0));
+        let mut test = Test { shell, cx, log, _one };
+        test.cx.run_until_parked();
+        test.go(|shell, window, cx| {
+            // Clicked before the sign-in is through.
+            for number in [1, 2] {
+                let link = format!("{}/o/r/issues/{number}", client.base);
+                shell.run_errand(Errand { link, ..Errand::default() }, window, cx);
+            }
+            let me = User { login: "me".into(), ..User::default() };
+            shell.start(client, me, window, cx);
+        });
+        test
+    }
+
+    impl Test<'_> {
+        fn go<R>(
+            &mut self,
+            then: impl FnOnce(&mut Shell, &mut gpui_kit::Window, &mut gpui_kit::Context<Shell>) -> R,
+        ) -> R {
+            let shell = self.shell.clone();
+            self.cx.update(|window, cx| shell.update(cx, |shell, cx| then(shell, window, cx)))
+        }
+
+        fn view(&mut self) -> Entity<IssueView> {
+            self.go(|shell, _, _| match &shell.tabs[shell.active.unwrap()].page {
+                Some(Page::Issue(view)) => view.clone(),
+                _ => panic!("no conversation"),
+            })
+        }
+
+        fn open(&mut self) -> Entity<IssueView> {
+            self.go(|shell, window, cx| {
+                let subject = Subject {
+                    repo: "o/r".into(),
+                    number: 7,
+                    kind: Kind::Pull,
+                    title: "T".into(),
+                    ..Subject::default()
+                };
+                shell.open(subject, Jump::Default, window, cx);
+            });
+            self.view()
+        }
+
+        fn close(&mut self) {
+            self.go(|shell, window, cx| shell.close(shell.active.unwrap(), window, cx));
+        }
+
+        fn field(&mut self, view: &Entity<IssueView>) -> (String, Option<i64>, usize) {
+            view.read_with(self.cx, field)
+        }
+
+        fn write(&mut self, view: &Entity<IssueView>, text: &str) {
+            self.cx.update(|window, cx| view.update(cx, |view, cx| comment(view, text, window, cx)));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_tab_that_is_still_sending_comes_back_as_it_was(cx: &mut TestAppContext) {
+        let mut test = start(cx, Arc::new(|_, _| None));
+        let view = test.open();
+        test.cx.run_until_parked();
+        // Nothing is answered before the next `run_until_parked`.
+        test.write(&view, "hello");
+        test.close();
+        let again = test.open();
+        assert!(again == view && again.read_with(test.cx, |view, _| view.sends()));
+        // A second click meanwhile does nothing.
+        test.write(&again, "hello");
+        test.cx.run_until_parked();
+        assert_eq!(test.field(&again), (String::new(), None, 0));
+        assert_eq!(posts(&test.log, "/issues/7/comments").len(), 1);
+
+        // And the same when it is opened only after the answer.
+        test.write(&again, "hello again");
+        test.close();
+        test.cx.run_until_parked();
+        assert!(test.go(|shell, _, _| shell.sending.is_empty() && shell.notice.is_none()));
+        let third = test.open();
+        assert!(third != view);
+        assert_eq!(test.field(&third).0, "");
+        assert_eq!(posts(&test.log, "/issues/7/comments").len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn what_fails_after_its_tab_was_closed_is_said_and_kept(cx: &mut TestAppContext) {
+        let down = Arc::new(AtomicBool::new(true));
+        let now = down.clone();
+        let fails = move |line: &str, _: &str| {
+            let part = line.starts_with("POST") && (line.contains("/assets") || line.contains("/issues/7/"));
+            (part && now.load(Ordering::SeqCst)).then(|| (500, "{}".to_owned()))
+        };
+        let mut test = start(cx, Arc::new(fails));
+        let view = test.open();
+        test.cx.run_until_parked();
+        test.write(&view, "hello");
+        test.close();
+        test.cx.run_until_parked();
+        let (notice, error) = test.go(|shell, _, _| shell.notice.clone()).unwrap();
+        assert!(error && notice.contains("o/r#7") && notice.contains("500"), "{notice}");
+        let view = test.open();
+        assert_eq!(test.field(&view), ("hello".into(), None, 0));
+    }
+
+    /// The comment is there, its picture is not. The next try must not be a second comment.
+    #[gpui_kit::test]
+    fn a_picture_that_fails_after_its_tab_was_closed_belongs_to_its_comment(cx: &mut TestAppContext) {
+        let fails = |line: &str, _: &str| (line.contains("/assets")).then(|| (500, "{}".to_owned()));
+        let mut test = start(cx, Arc::new(fails));
+        let view = test.open();
+        test.cx.run_until_parked();
+        view.update(test.cx, |view, _| add_picture(view));
+        test.write(&view, "look");
+        test.close();
+        test.cx.run_until_parked();
+        let view = test.open();
+        assert_eq!(test.field(&view), ("look".into(), Some(5), 1));
+        test.write(&view, "look");
+        test.cx.run_until_parked();
+        assert_eq!(posts(&test.log, "/issues/7/comments").len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_half_written_answer_outlives_an_edit_and_its_tab(cx: &mut TestAppContext) {
+        let mut test = start(cx, Arc::new(|_, _| None));
+        let view = test.open();
+        test.cx.run_until_parked();
+        view.update(test.cx, |view, _| edit(view, "my long answer"));
+        test.write(&view, "changed");
+        test.close();
+        test.cx.run_until_parked();
+        let view = test.open();
+        assert_eq!(test.field(&view), ("my long answer".into(), None, 0));
+        // The same without anything on its way, and through another account and back.
+        test.go(|shell, window, cx| shell.end_session(window, cx));
+        test.go(|shell, window, cx| {
+            let client = shell.clients["me"].clone();
+            shell.start(client, User { login: "me".into(), ..User::default() }, window, cx);
+        });
+        let view = test.open();
+        assert_eq!(test.field(&view).0, "my long answer");
+    }
+
+    #[gpui_kit::test]
+    fn only_one_thing_lies_on_top(cx: &mut TestAppContext) {
+        let mut test = start(cx, Arc::new(|_, _| None));
+        test.cx.run_until_parked();
+        let look_up =
+            |shell: &mut Shell, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Shell>| {
+                let client = shell.session.as_ref().unwrap().client.clone();
+                shell.look_up(client, "https://x/a".into(), window, cx);
+            };
+        test.go(|shell, window, cx| {
+            // All clicks on notifications counted.
+            assert_eq!(shell.tabs.iter().map(|tab| tab.subject.number).collect::<Vec<_>>(), [1, 2]);
+            look_up(shell, window, cx);
+            shell.toggle_settings(window, cx);
+            assert!(matches!(shell.cover, Cover::Settings { .. }));
+        });
+        // The answer about the link comes too late to cover the settings.
+        test.cx.run_until_parked();
+        test.go(|shell, window, cx| {
+            assert!(matches!(shell.cover, Cover::Settings { .. }));
+            shell.toggle_palette(window, cx);
+            assert!(shell.cover.palette().is_some());
+            shell.step(1, window, cx);
+            assert!(matches!(shell.cover, Cover::None) && shell.focus.is_focused(window));
+            shell.toggle_palette(window, cx);
+            shell.toggle_settings(window, cx);
+            assert!(matches!(shell.cover, Cover::Settings { .. }));
+            shell.close(0, window, cx);
+            assert!(matches!(shell.cover, Cover::None));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_old_poll_that_answers_late_does_not_count(cx: &mut TestAppContext) {
+        let mut test = start(cx, Arc::new(|_, _| None));
+        test.cx.run_until_parked();
+        let poll = |number, ids: &[i64]| {
+            let item = |id: &i64| -> Notification {
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "unread": true, "updated_at": "2026-12-27T20:00:00Z",
+                    "repository": { "full_name": "o/r" },
+                    "subject": { "type": "Issue", "title": "T", "url": format!("https://x/api/v1/repos/o/r/issues/{id}") },
+                }))
+                .unwrap()
+            };
+            Fetched { number, unread: Ok(ids.iter().map(item).collect()), recent: None }
+        };
+        let ids = test.go(|shell, window, cx| {
+            shell.settings.seen = None;
+            shell.polled(poll(100, &[30, 31]), window, cx);
+            shell.polled(poll(99, &[30]), window, cx);
+            let before = shell.notifications.len();
+            // Read here, while a poll from before that is still on its way.
+            shell.mark_read(30, window, cx);
+            shell.polled(poll(101, &[30, 31]), window, cx);
+            (before, shell.notifications.iter().map(|item| item.id).collect::<Vec<_>>())
+        });
+        assert_eq!(ids, (2, vec![31]));
+    }
+
+    #[gpui_kit::test]
+    fn lists_and_search_say_when_they_fail(cx: &mut TestAppContext) {
+        let down = Arc::new(AtomicBool::new(true));
+        let now = down.clone();
+        let fails = move |line: &str, _: &str| {
+            // The repositories are there, only the search is not.
+            if line.contains("/repos?") {
+                return Some((200, "[]".to_owned()));
+            }
+            line.contains("/issues/search").then(|| match now.load(Ordering::SeqCst) {
+                true => (500, "{}".to_owned()),
+                false => (200, "[]".to_owned()),
+            })
+        };
+        let mut test = start(cx, Arc::new(fails));
+        // Asked for again while the first is running: once more after it, and then it is over.
+        test.go(|shell, _, cx| {
+            shell.section = Section::Issues;
+            shell.load_lists(cx);
+            assert!(matches!(shell.lists, Lists::Loading { again: true, .. }));
+        });
+        test.cx.run_until_parked();
+        test.go(|shell, window, cx| {
+            assert!(matches!(shell.lists, Lists::Idle) && shell.issues.is_none());
+            assert!(shell.lists_error.as_ref().unwrap().contains("500"));
+            shell.toggle_palette(window, cx);
+            let input = shell.cover.palette().unwrap().input.clone();
+            input.update(cx, |input, cx| input.set_value("zebra", window, cx));
+            shell.palette_search(cx);
+            assert!(matches!(shell.cover.palette().unwrap().search, Search::Running { .. }));
+        });
+        test.cx.executor().advance_clock(std::time::Duration::from_millis(300));
+        test.cx.run_until_parked();
+        test.go(|shell, _, _| {
+            assert!(
+                matches!(&shell.cover.palette().unwrap().search, Search::Failed(why) if why.contains("500"))
+            );
+        });
+        down.store(false, Ordering::SeqCst);
+        test.go(|shell, _, cx| shell.load_lists(cx));
+        test.cx.run_until_parked();
+        test.go(|shell, _, _| assert!(shell.issues.is_some()));
+    }
 
     /// Nobody would take the login if its page was gone.
     #[gpui_kit::test]
     fn a_click_on_a_notification_waits_for_a_login_that_is_being_stored(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        cx.executor().allow_parking();
-        let (shell, cx) = cx.add_window_view(|window, cx| {
-            let (_, errands) = futures::channel::mpsc::unbounded();
-            let (clicked, _) = futures::channel::mpsc::unbounded();
-            Shell::new(Arc::new(ImageHttp(Mutex::new(None))), (clicked, errands), window, cx)
-        });
-        let go = |shell: &mut Shell, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Shell>| {
-            let base = "http://127.0.0.1:1".to_owned();
-            let tokens = Tokens { access: "x".into(), refresh: String::new(), expires: None };
-            let client = Client::new(base.clone(), base.clone(), tokens).with_key("me".into(), 0);
-            shell.settings.enter(&base, "me", &User { login: "me".into(), ..User::default() });
-            shell.settings.issuer = Some(base);
-            shell.clients.insert("me".into(), Arc::new(client));
+        let mut test = start(cx, Arc::new(|_, _| None));
+        test.go(|shell, window, cx| {
             shell.show_login(None, window, cx);
             let login = shell.login.as_ref().unwrap().0.clone();
             for storing in [true, false] {
@@ -2842,9 +3334,8 @@ mod states {
                 let link = "http://127.0.0.1:1/o/r/issues/9".to_owned();
                 shell.run_errand(Errand { link, account: "me".into(), ..Errand::default() }, window, cx);
                 assert_eq!(shell.login.is_some(), storing);
-                assert_eq!(shell.errand.is_some(), storing, "it waits for the login");
+                assert_eq!(shell.errands.len() == 1, storing, "it waits for the login");
             }
-        };
-        cx.update(|window, cx| shell.update(cx, |shell, cx| go(shell, window, cx)));
+        });
     }
 }

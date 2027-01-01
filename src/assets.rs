@@ -16,6 +16,7 @@ icons![
     "amboso",
     "arrow-right",
     "check",
+    "check-circle",
     "check-circle-fill",
     "chevron-down",
     "chevron-right",
@@ -60,6 +61,7 @@ icons![
     "tag",
     "unmute",
     "x",
+    "x-circle",
     "x-circle-fill",
 ];
 

@@ -443,6 +443,9 @@ pub struct Review {
     pub state: String,
     #[serde(default)]
     pub dismissed: bool,
+    /// The changes are not the ones any more that it was about.
+    #[serde(default)]
+    pub stale: bool,
     #[serde(default)]
     pub comments_count: u64,
 }
