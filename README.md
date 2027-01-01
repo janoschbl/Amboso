@@ -55,8 +55,8 @@ amboso/install.sh
 ```
 
 The script adds Amboso to your app launcher, and the folder can be deleted after that. Do the same again
-to update. It needs a 64 bit Intel or AMD computer, a graphics card with Vulkan, and a system from 2023 or
-newer, such as Ubuntu 23.04, Debian 12 or Fedora 37.
+to update. It needs a 64 bit Intel or AMD computer, a graphics card with Vulkan, and a system from 2022 or
+newer, such as Ubuntu 22.04, Debian 12 or Fedora 36.
 
 Then start Amboso, enter your server and sign in through the browser.
 
