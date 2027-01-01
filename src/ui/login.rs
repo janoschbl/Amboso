@@ -29,7 +29,8 @@ pub struct LoginView {
     server: Entity<InputState>,
     token: Entity<InputState>,
     with_token: bool,
-    /// Set while a sign-in runs. Turning it on ends the sign-in.
+    /// Set while a sign-in runs. Whoever turns it on first decides: the person who cancels, or the
+    /// sign-in itself when it stores the login and can no longer be taken back.
     cancel: Option<Arc<AtomicBool>>,
     in_browser: bool,
     error: Option<SharedString>,
@@ -107,8 +108,11 @@ impl LoginView {
         cx.spawn(async move |this, cx| {
             if server_found.await.is_ok() {
                 let _ = this.update(cx, |this, cx| {
-                    this.in_browser = true;
-                    cx.notify();
+                    // Cancelled by now, and maybe started again.
+                    if this.cancel.as_ref().is_some_and(|current| Arc::ptr_eq(current, &mine)) {
+                        this.in_browser = true;
+                        cx.notify();
+                    }
                 });
             }
             let result = receiver.await;
@@ -130,11 +134,31 @@ impl LoginView {
         .detach();
     }
 
-    fn stop(&mut self, cx: &mut Context<Self>) {
-        if let Some(cancel) = self.cancel.take() {
-            cancel.store(true, Ordering::Relaxed);
+    /// `false` if it is too late: the new login is being stored and arrives in a moment.
+    fn stop(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.cancel.as_ref().is_some_and(|cancel| cancel.swap(true, Ordering::Relaxed)) {
+            return false;
         }
+        self.cancel = None;
         cx.notify();
+        true
+    }
+
+    /// The new login is on its way to the keyring. Without this page nobody would take it.
+    pub fn is_storing(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub fn set_storing(&mut self, storing: bool) {
+        self.cancel = storing.then(|| Arc::new(AtomicBool::new(true)));
+    }
+
+    /// Go on without the sign-in that may be running.
+    fn leave(&mut self, event: LoginEvent, cx: &mut Context<Self>) {
+        if self.stop(cx) {
+            cx.emit(event);
+        }
     }
 }
 
@@ -168,7 +192,8 @@ fn connect(
     };
     let client = Client::new(server.base.clone(), server.issuer, tokens.clone());
     let user = client.me()?;
-    if cancel.load(Ordering::Relaxed) {
+    // From here on nobody can cancel any more, see `LoginView::cancel`.
+    if cancel.swap(true, Ordering::Relaxed) {
         anyhow::bail!(t("Anmeldung abgebrochen.", "Sign-in cancelled."));
     }
     // Somebody who is known already keeps their place.
@@ -189,7 +214,7 @@ impl LoginView {
             list_row(("account", index), false)
                 .items_center()
                 .child(account_label(account))
-                .on_click(cx.listener(move |_, _, _, cx| cx.emit(LoginEvent::Pick(key.clone()))))
+                .on_click(cx.listener(move |this, _, _, cx| this.leave(LoginEvent::Pick(key.clone()), cx)))
         });
         v_flex()
             .gap(px(6.))
@@ -250,11 +275,11 @@ impl Render for LoginView {
                         } else {
                             t("Verbinde…", "Connecting…")
                         }))
-                        .child(
-                            Button::new("cancel")
-                                .label(t("Abbrechen", "Cancel"))
-                                .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
-                        )
+                        .child(Button::new("cancel").label(t("Abbrechen", "Cancel")).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.stop(cx);
+                            },
+                        )))
                         .into_any_element()
                 } else {
                     v_flex()
@@ -295,11 +320,61 @@ impl Render for LoginView {
                         .id("remove")
                         .cursor_pointer()
                         .hover(|style| style.text_color(c(p().text)))
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(LoginEvent::Remove)))
+                        .on_click(cx.listener(|this, _, _, cx| this.leave(LoginEvent::Remove, cx)))
                 }))
                 .when(self.accounts.iter().any(|(_, offered)| *offered), |this| {
                     this.child(self.signed_in(cx))
                 }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+
+    use gpui_kit::TestAppContext;
+
+    use super::*;
+
+    /// Signs in with a token. `late` happens while the server says who that is.
+    fn sign_in(name: &'static str, late: impl Fn(&AtomicBool) + Send + Sync + 'static) -> (bool, bool) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let seen = cancel.clone();
+        let base = crate::fake::serve(move |request, _| {
+            if request.contains("openid-configuration") {
+                return r#"{"authorization_endpoint":"https://x/login/oauth/authorize"}"#.into();
+            }
+            late(&seen);
+            format!(r#"{{"login":"{name}"}}"#)
+        });
+        let (found, _found) = futures::channel::oneshot::channel();
+        let result = connect(&base, Some("x".into()), &[], found, &cancel);
+        let stored = store::load_tokens(&store::account_key(&base, name)).unwrap().is_some();
+        // A cancel that comes now has to find out that it is too late.
+        assert!(cancel.load(Ordering::Relaxed));
+        (result.is_ok(), stored)
+    }
+
+    #[test]
+    fn a_cancelled_sign_in_stores_nothing() {
+        assert_eq!(sign_in("calm", |_| {}), (true, true));
+        assert_eq!(sign_in("torn", |cancel| cancel.store(true, Ordering::Relaxed)), (false, false));
+    }
+
+    #[gpui_kit::test]
+    fn a_login_that_is_being_stored_is_not_cancelled(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|window, cx| LoginView::new(None, None, Vec::new(), window, cx));
+        for (stored, stopped) in [(true, false), (false, true)] {
+            view.update(cx, |view, cx| {
+                let cancel = Arc::new(AtomicBool::new(stored));
+                view.cancel = Some(cancel.clone());
+                assert_eq!(view.is_storing(), stored);
+                assert_eq!(view.stop(cx), stopped);
+                assert_eq!(view.cancel.is_none(), stopped);
+                assert!(cancel.load(Ordering::Relaxed));
+            });
+        }
     }
 }

@@ -194,6 +194,18 @@ struct Palette {
     _events: Subscription,
 }
 
+/// Getting the stored login ready.
+enum Resume {
+    No,
+    /// Again and again while there is no connection.
+    Running {
+        _task: Task<()>,
+    },
+    /// The keyring does not give it out. Asking again would only open its window again, so that is
+    /// up to the user.
+    Unreadable(SharedString),
+}
+
 pub struct Shell {
     images: Arc<ImageHttp>,
     settings: Settings,
@@ -203,7 +215,7 @@ pub struct Shell {
     /// spend the same one-time refresh token.
     clients: HashMap<String, Arc<Client>>,
     /// Gets the stored login ready, again and again while there is no connection.
-    resuming: Option<Task<()>>,
+    resume: Resume,
     section: Section,
     notifications: Vec<Notification>,
     /// Newest comments by notification, so a poll does not fetch them again.
@@ -283,7 +295,7 @@ impl Shell {
             login: None,
             session: None,
             clients: HashMap::new(),
-            resuming: None,
+            resume: Resume::No,
             section: Section::Inbox,
             notifications: Vec::new(),
             previews: HashMap::new(),
@@ -342,46 +354,56 @@ impl Shell {
             return self.start(client, me, window, cx);
         }
         // Dropped as soon as somebody else is asked for, so an answer never opens the wrong account.
-        self.resuming = Some(cx.spawn_in(window, async move |this, cx| {
-            loop {
-                let (server, key, known) = (server.clone(), key.clone(), known.clone());
-                let job = cx.background_executor().spawn(async move {
-                    let round = store::round(&key);
-                    let Some(tokens) = store::load_tokens(&key) else { anyhow::bail!(SignedOut) };
-                    // Same person as the last time: start with what is kept. The first poll finds out
-                    // whether the server still agrees.
-                    if let Some((me, issuer)) = known {
-                        return Ok((Arc::new(Client::new(server, issuer, tokens).with_key(key, round)), me));
+        self.resume = Resume::Running {
+            _task: cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    let (server, key, known) = (server.clone(), key.clone(), known.clone());
+                    let job = cx.background_executor().spawn(async move {
+                        let round = store::round(&key);
+                        let Some(tokens) = store::load_tokens(&key)? else { anyhow::bail!(SignedOut) };
+                        // Same person as the last time: start with what is kept. The first poll finds out
+                        // whether the server still agrees.
+                        if let Some((me, issuer)) = known {
+                            return Ok((
+                                Arc::new(Client::new(server, issuer, tokens).with_key(key, round)),
+                                me,
+                            ));
+                        }
+                        let issuer = crate::auth::discover(&server)
+                            .map_or_else(|_| server.clone(), |server| server.issuer);
+                        let client = Client::new(server, issuer, tokens).with_key(key, round);
+                        let me = client.me()?;
+                        Ok((Arc::new(client), me))
+                    });
+                    let result = job.await;
+                    let again = this.update_in(cx, |this, window, cx| match result {
+                        Ok((client, me)) => {
+                            this.start(client, me, window, cx);
+                            false
+                        }
+                        Err(error) if error.is::<SignedOut>() => {
+                            this.show_login(Some(error.to_string().into()), window, cx);
+                            false
+                        }
+                        Err(error) if error.is::<store::Unreadable>() => {
+                            this.resume = Resume::Unreadable(error.to_string().into());
+                            cx.notify();
+                            false
+                        }
+                        Err(error) => {
+                            // The login may still be good. Keep trying instead of asking for it again.
+                            this.offline = Some(format!("{error:#}").into());
+                            cx.notify();
+                            true
+                        }
+                    });
+                    if !again.unwrap_or(false) {
+                        return;
                     }
-                    let issuer = crate::auth::discover(&server)
-                        .map_or_else(|_| server.clone(), |server| server.issuer);
-                    let client = Client::new(server, issuer, tokens).with_key(key, round);
-                    let me = client.me()?;
-                    Ok((Arc::new(client), me))
-                });
-                let result = job.await;
-                let again = this.update_in(cx, |this, window, cx| match result {
-                    Ok((client, me)) => {
-                        this.start(client, me, window, cx);
-                        false
-                    }
-                    Err(error) if error.is::<SignedOut>() => {
-                        this.show_login(Some(error.to_string().into()), window, cx);
-                        false
-                    }
-                    Err(error) => {
-                        // The login may still be good. Keep trying instead of asking for it again.
-                        this.offline = Some(format!("{error:#}").into());
-                        cx.notify();
-                        true
-                    }
-                });
-                if !again.unwrap_or(false) {
-                    return;
+                    cx.background_executor().timer(Duration::from_secs(10)).await;
                 }
-                cx.background_executor().timer(Duration::from_secs(10)).await;
-            }
-        }));
+            }),
+        };
     }
 
     /// `error` says why the open account has to sign in again. Without one it is still good, and is
@@ -438,7 +460,7 @@ impl Shell {
 
     fn end_session(&mut self) {
         self.session = None;
-        self.resuming = None;
+        self.resume = Resume::No;
         self.ready.clear();
         self.spin = None;
         *self.images.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -473,7 +495,7 @@ impl Shell {
         *self.images.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(client.clone());
         self.session = Some(Session { client, me });
         self.login = None;
-        self.resuming = None;
+        self.resume = Resume::No;
         self.offline = None;
         self.tabs = self
             .settings
@@ -930,6 +952,11 @@ impl Shell {
     /// What a click on a notification or a second start of the app asked for.
     fn run_errand(&mut self, errand: Errand, window: &mut Window, cx: &mut Context<Self>) {
         if errand.link.is_empty() {
+            return;
+        }
+        // It would take the place of a login that arrives in a moment. `start` goes on with it.
+        if self.login.as_ref().is_some_and(|(login, _)| login.read(cx).is_storing()) {
+            self.errand = Some(errand);
             return;
         }
         let accounts = self.settings.accounts();
@@ -2628,26 +2655,57 @@ impl Render for Shell {
             return base.child(TitleBar::new().on_close_window(|_, _, cx| cx.quit())).child(login.clone());
         }
         let Some(session) = &self.session else {
+            let locked = match &self.resume {
+                Resume::Unreadable(error) => Some(error.clone()),
+                _ => None,
+            };
             return base.child(TitleBar::new().on_close_window(|_, _, cx| cx.quit())).child(
-                div().flex_1().flex().items_center().justify_center().child(match &self.offline {
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(match locked.as_ref().or(self.offline.as_ref()) {
                     Some(error) => v_flex()
                         .w(px(420.))
                         .gap(px(12.))
                         .child(error_line(error.clone()))
-                        .child(meta(t(
-                            "Amboso versucht es alle 10 Sekunden noch einmal.",
-                            "Amboso tries again every 10 seconds.",
-                        )))
+                        .child(meta(if locked.is_some() {
+                            t(
+                                "Du wurdest nicht abgemeldet. Ist der Schlüsselbund gesperrt, entsperre ihn.",
+                                "You have not been signed out. If the keyring is locked, unlock it.",
+                            )
+                        } else {
+                            t(
+                                "Amboso versucht es alle 10 Sekunden noch einmal.",
+                                "Amboso tries again every 10 seconds.",
+                            )
+                        }))
                         .child(
-                            h_flex().child(
-                                Button::new("other-server")
-                                    .h(px(28.))
-                                    .px(px(12.))
-                                    .label(t("Anders anmelden", "Sign in differently"))
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.show_login(None, window, cx)),
-                                    ),
-                            ),
+                            h_flex()
+                                .gap(px(8.))
+                                .when(locked.is_some(), |this| {
+                                    this.child(
+                                        Button::new("read-again")
+                                            .primary()
+                                            .h(px(28.))
+                                            .px(px(12.))
+                                            .label(t("Nochmal versuchen", "Try again"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.resume(window, cx);
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("other-server")
+                                        .h(px(28.))
+                                        .px(px(12.))
+                                        .label(t("Anders anmelden", "Sign in differently"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.show_login(None, window, cx)
+                                        })),
+                                ),
                         ),
                     None => empty(t("Verbinde…", "Connecting…")),
                 }),
@@ -2747,5 +2805,46 @@ mod tests {
         let recent = vec![item(3, 20, false, "Pull"), item(2, 10, false, "Pull"), item(4, 40, true, "Pull")];
         let ids: Vec<(i64, bool)> = merged(&unread, recent).iter().map(|i| (i.id, i.unread)).collect();
         assert_eq!(ids, [(1, true), (3, false), (2, true)]);
+    }
+}
+
+#[cfg(test)]
+mod states {
+    use std::sync::{Arc, Mutex};
+
+    use gpui_kit::TestAppContext;
+
+    use super::{Errand, Shell};
+    use crate::api::{Client, Tokens, User};
+    use crate::images::ImageHttp;
+
+    /// Nobody would take the login if its page was gone.
+    #[gpui_kit::test]
+    fn a_click_on_a_notification_waits_for_a_login_that_is_being_stored(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (_, errands) = futures::channel::mpsc::unbounded();
+            let (clicked, _) = futures::channel::mpsc::unbounded();
+            Shell::new(Arc::new(ImageHttp(Mutex::new(None))), (clicked, errands), window, cx)
+        });
+        let go = |shell: &mut Shell, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Shell>| {
+            let base = "http://127.0.0.1:1".to_owned();
+            let tokens = Tokens { access: "x".into(), refresh: String::new(), expires: None };
+            let client = Client::new(base.clone(), base.clone(), tokens).with_key("me".into(), 0);
+            shell.settings.enter(&base, "me", &User { login: "me".into(), ..User::default() });
+            shell.settings.issuer = Some(base);
+            shell.clients.insert("me".into(), Arc::new(client));
+            shell.show_login(None, window, cx);
+            let login = shell.login.as_ref().unwrap().0.clone();
+            for storing in [true, false] {
+                login.update(cx, |login, _| login.set_storing(storing));
+                let link = "http://127.0.0.1:1/o/r/issues/9".to_owned();
+                shell.run_errand(Errand { link, account: "me".into(), ..Errand::default() }, window, cx);
+                assert_eq!(shell.login.is_some(), storing);
+                assert_eq!(shell.errand.is_some(), storing, "it waits for the login");
+            }
+        };
+        cx.update(|window, cx| shell.update(cx, |shell, cx| go(shell, window, cx)));
     }
 }
