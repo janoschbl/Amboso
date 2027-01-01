@@ -9,6 +9,7 @@ mod fake;
 mod history;
 mod images;
 mod instance;
+mod links;
 mod notify;
 mod similar;
 mod store;
@@ -56,6 +57,7 @@ fn main() {
         gpui_kit::init(cx);
         theme::load_fonts(cx);
         theme::apply(true, cx);
+        ui::press::bind_keys(cx);
         shell::bind_keys(cx);
         ui::suggest::bind_keys(cx);
         ui::issue::bind_keys(cx);
@@ -95,6 +97,8 @@ fn main() {
                 ui::CopyText,
                 ui::OpenWeb,
                 ui::PutAside,
+                ui::press::NextArea,
+                ui::press::PreviousArea,
                 GoToTab,
                 TogglePalette,
                 PaletteUp,

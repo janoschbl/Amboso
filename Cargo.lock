@@ -177,6 +177,7 @@ dependencies = [
  "image",
  "keyring",
  "libloading",
+ "markdown",
  "notify-rust",
  "open",
  "regex",

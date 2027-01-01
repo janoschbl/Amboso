@@ -18,6 +18,7 @@ gpui-kit = { version = "=0.7.1", features = ["tree-sitter-languages"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 keyring = { version = "3", default-features = false, features = ["async-secret-service", "async-io", "crypto-rust", "apple-native", "windows-native"] }
 libloading = "0.8"
+markdown = "1"
 notify-rust = "4"
 open = "5"
 regex = "1"

@@ -24,6 +24,8 @@ pub struct Palette {
     pub accent_text: u32,
     pub accent_strong: u32,
     pub on_accent: u32,
+    /// Ring around what the keyboard is on. It has to stand out from the accent as well.
+    pub focus: u32,
     /// Fill of your own comments.
     pub own_comment: u32,
     pub green: u32,
@@ -55,6 +57,7 @@ const DARK: Palette = Palette {
     accent_text: 0xe08a5c,
     accent_strong: 0xa84f27,
     on_accent: 0x0f0f10,
+    focus: 0xf2ab84,
     own_comment: 0x2e1d15,
     green: 0x22c55e,
     red: 0xf87171,
@@ -83,6 +86,7 @@ const LIGHT: Palette = Palette {
     accent_text: 0xa84a1d,
     accent_strong: 0x93421d,
     on_accent: 0xffffff,
+    focus: 0x6b2c0e,
     own_comment: 0xfbebe1,
     green: 0x15803d,
     red: 0xc81e1e,
@@ -187,7 +191,7 @@ pub fn apply(dark: bool, cx: &mut App) {
         colors.link = c(p.accent_text);
         colors.link_hover = c(p.accent);
         colors.link_active = c(p.accent_strong);
-        colors.ring = c(p.accent);
+        colors.ring = c(p.focus);
         colors.caret = c(p.accent);
         colors.input = c(p.border_strong);
         colors.selection = ca(p.selection);

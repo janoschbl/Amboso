@@ -5,7 +5,8 @@ use gpui_kit::component::h_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{icon, icon_button};
+use super::icon;
+use super::press::{Area, Press};
 use crate::api::Client;
 use crate::i18n::t;
 use crate::theme::{c, p};
@@ -54,7 +55,7 @@ fn clock(seconds: f64) -> String {
 
 pub struct Viewer {
     resource: Picture,
-    focus: FocusHandle,
+    area: Area,
     previous: Option<FocusHandle>,
     zoom: f32,
     offset: Point<Pixels>,
@@ -72,9 +73,9 @@ impl Viewer {
 
     pub fn from_picture(resource: Picture, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let previous = window.focused(cx);
-        let focus = cx.focus_handle();
-        focus.focus(window, cx);
-        Self { resource, focus, previous, zoom: 1., offset: Point::default(), drag: None, pressed: false }
+        let area = Area::new(cx);
+        area.focus(window, cx);
+        Self { resource, area, previous, zoom: 1., offset: Point::default(), drag: None, pressed: false }
     }
 
     pub fn video(client: Arc<Client>, url: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -232,13 +233,11 @@ impl Render for Viewer {
                     .child(message)
                     .when_some(failed, |this, (reason, url)| {
                         this.child(div().max_w(px(560.)).text_size(px(12.)).opacity(0.7).child(reason)).child(
-                            div()
-                                .id("video-browser")
+                            Press::new("video-browser", t("Im Browser öffnen", "Open in browser"))
                                 .px(px(12.))
                                 .py(px(6.))
                                 .rounded(px(6.))
                                 .bg(rgba(0x20232bdf))
-                                .cursor_pointer()
                                 .child(t("Im Browser öffnen", "Open in browser"))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(move |_, _, cx| cx.open_url(&url)),
@@ -252,9 +251,13 @@ impl Render for Viewer {
         let bar = playing
             .filter(|(state, ..)| state.error.is_none())
             .map(|(state, seeking, _)| self.bar(&state, seeking, viewport.width, cx));
-        div()
+        let close = Press::icon("close-picture", "x", t("Schließen", "Close"))
+            .rounded_full()
+            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)));
+        let viewer = div()
             .id("viewer")
-            .track_focus(&self.focus)
+            .role(Role::Dialog)
+            .aria_label(if is_video { "Video" } else { t("Bild", "Picture") })
             .absolute()
             .inset_0()
             .occlude()
@@ -270,10 +273,24 @@ impl Render for Viewer {
                     "+" | "=" => this.scale(1.25, Point::default()),
                     "-" => this.scale(0.8, Point::default()),
                     "0" => this.scale(0., Point::default()),
+                    key @ ("left" | "right" | "up" | "down") if this.player().is_none() => {
+                        if this.zoom <= 1. {
+                            return;
+                        }
+                        // Like the scroll bars of a page: down shows what is further down.
+                        this.offset += match key {
+                            "left" => point(px(80.), px(0.)),
+                            "right" => point(px(-80.), px(0.)),
+                            "up" => point(px(0.), px(80.)),
+                            _ => point(px(0.), px(-80.)),
+                        };
+                    }
                     key => {
                         let Some(player) = this.player() else { return };
                         match key {
-                            "space" | "k" => player.toggle(),
+                            // On a button it presses that button.
+                            "space" if this.area.is_focused(window) => player.toggle(),
+                            "k" => player.toggle(),
                             "left" => player.skip(-5.),
                             "right" => player.skip(5.),
                             "home" => player.seek(0.),
@@ -349,14 +366,12 @@ impl Render for Viewer {
                                 )
                             )))
                             .child(
-                                div()
-                                    .id("go-on")
+                                Press::new("go-on", t("Nochmal versuchen", "Try again"))
                                     .flex_none()
                                     .px(px(12.))
                                     .py(px(4.))
                                     .rounded(px(6.))
                                     .bg(rgba(0xffffff1f))
-                                    .cursor_pointer()
                                     .child(t("Nochmal versuchen", "Try again"))
                                     .on_click(cx.listener(|this, _, _, _| {
                                         if let Some(player) = this.player() {
@@ -374,8 +389,10 @@ impl Render for Viewer {
                     .right(px(12.))
                     .rounded_full()
                     .bg(rgba(0x20232bdf))
-                    .child(icon_button("close-picture", "x", t("Schließen", "Close"))),
-            )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(close),
+            );
+        self.area.trap(viewer)
     }
 }
 
@@ -398,7 +415,7 @@ impl Viewer {
             if state.muted { ("mute", t("Ton an", "Unmute")) } else { ("unmute", t("Ton aus", "Mute")) };
         let width = bar_width(viewport);
         let button = |id: &'static str, name: &str, tip| {
-            super::button_box(id, tip).child(icon(name).text_color(white()))
+            Press::icon_box(id, tip).child(icon(name).text_color(white()))
         };
         h_flex()
             .id("video-bar")

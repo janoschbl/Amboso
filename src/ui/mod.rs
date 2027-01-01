@@ -1,6 +1,7 @@
 pub mod aim;
 pub mod issue;
 pub mod login;
+pub mod press;
 pub mod repo;
 pub mod settings;
 pub mod shell;
@@ -8,13 +9,13 @@ pub mod suggest;
 mod viewer;
 
 use gpui_kit::component::Icon;
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use self::press::Press;
 use crate::api::{Issue, Kind, Spot, State, Subject, User};
 use crate::i18n::{ago, t};
 use crate::theme::{self, c, p};
@@ -71,6 +72,18 @@ pub struct CopyText(pub SharedString);
 /// What can be done with a pull request, issue or repository, wherever it is shown.
 pub fn subject_menu(menu: PopupMenu, subject: &Subject) -> PopupMenu {
     spot_menu(menu, &subject.into())
+}
+
+/// The addresses in a message. Inside the text only the mouse gets to them.
+pub fn link_menu(menu: PopupMenu, links: &[(String, String)]) -> PopupMenu {
+    links.iter().fold(menu, |menu, (label, url)| {
+        let mut short: String = label.chars().take(48).collect();
+        if short.len() < label.len() {
+            short.push('…');
+        }
+        let label = format!("{} {short}", t("Öffnen:", "Open:"));
+        menu.menu(label, Box::new(OpenLink(url.clone().into())))
+    })
 }
 
 /// The same for one message. `selected` is the part of it that is marked with the mouse.
@@ -178,43 +191,31 @@ pub fn meta_box() -> Div {
     div().text_size(px(12.)).line_height(px(16.)).text_color(c(p().text_muted))
 }
 
-pub fn icon_button(id: impl Into<ElementId>, name: &str, tip: &'static str) -> Stateful<Div> {
-    button_box(id, tip).child(icon(name))
-}
-
-/// An icon button without its icon, for one that moves.
-pub fn button_box(id: impl Into<ElementId>, tip: &'static str) -> Stateful<Div> {
-    div()
-        .id(id.into())
-        .size(px(28.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.))
-        .cursor_pointer()
-        .hover(|style| style.bg(c(p().raised)))
-        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-}
-
 /// Text tabs with an underline, as in the Rusty Teams conversation header.
 pub fn text_tab(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     count: Option<usize>,
     active: bool,
-) -> Stateful<Div> {
-    h_flex()
-        .id(id.into())
+) -> Press {
+    let label = label.into();
+    Press::new(id, label.clone())
+        .role(Role::Tab)
+        .aria_selected(active)
         .relative()
         .h(px(36.))
+        // Room for the ring, without moving the words.
+        .px(px(5.))
+        .mx(px(-5.))
         .gap(px(6.))
-        .border_b_2()
-        .border_color(if active { c(p().accent) } else { transparent_black() })
+        .pb(px(2.))
+        .when(active, |this| {
+            this.child(div().absolute().bottom_0().left(px(5.)).right(px(5.)).h(px(2.)).bg(c(p().accent)))
+        })
         .text_color(c(if active { p().text } else { p().text_muted }))
         .when(active, |this| this.font_weight(FontWeight::SEMIBOLD))
-        .when(!active, |this| this.cursor_pointer().hover(|style| style.text_color(c(p().text))))
-        .child(label.into())
+        .when(!active, |this| this.hover(|style| style.text_color(c(p().text))))
+        .child(label)
         .when_some(count, |this, count| this.child(meta(count.to_string()).font_weight(FontWeight::NORMAL)))
 }
 
@@ -243,7 +244,8 @@ pub fn issue_row(
 ) -> AnyElement {
     let subject = issue.subject(repo);
     let menu = subject.clone();
-    list_row(id, active)
+    let label = format!("#{} {}, {}", subject.number, subject.title, subject.repo);
+    list_row(id, label, active)
         .child(aim::subject(&subject))
         .child(div().pt(px(2.)).child(subject_icon(&subject)))
         .child(
@@ -291,7 +293,7 @@ pub fn issue_row(
             )
         })
         .on_click(move |_, window, cx| window.dispatch_action(Box::new(OpenSubject(subject.clone())), cx))
-        .context_menu(move |this, _, _| subject_menu(this, &menu))
+        .menu(move |this, _, _| subject_menu(this, &menu))
         .into_any_element()
 }
 
@@ -303,17 +305,17 @@ pub fn numbered(number: u64, title: &str) -> Div {
     div().child(StyledText::new(format!("{mark} {title}")).with_highlights([(range, style)]))
 }
 
-pub fn list_row(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
-    h_flex()
-        .id(id.into())
+pub fn list_row(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool) -> Press {
+    Press::new(id, label)
+        .aria_selected(active)
         .relative()
         .items_start()
         .w_full()
+        .flex_none()
         .gap(px(10.))
         .px(px(10.))
         .py(px(8.))
         .rounded(px(8.))
-        .cursor_pointer()
         .when(active, |this| this.bg(c(p().raised)))
         .when(!active, |this| this.hover(|style| style.bg(c(p().row_hover))))
 }

@@ -1,6 +1,7 @@
 //! A pull request or issue tab: conversation, changed files, commits.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -14,10 +15,11 @@ use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::press::{Area, Press, RowDown, RowUp, Scroller, Seen, Walk};
 use super::suggest::{AttachmentEvent, Composer, PendingImage};
 use super::{
-    AskT3, RunT3, aim, avatar, empty, error_line, icon, markdown, mention_mark, menu_icon, message_menu,
-    meta, meta_box, state_look, subject_menu, text_tab,
+    AskT3, RunT3, aim, avatar, empty, error_line, icon, link_menu, markdown, mention_mark, menu_icon,
+    message_menu, meta, meta_box, state_look, subject_menu, text_tab,
 };
 use crate::api::{
     Client, Commit, Details, Event, Issue, Kind, LineRef, Message, ReviewComment, SignedOut, Spot, State,
@@ -35,7 +37,10 @@ use amboso_core::story::{self, Link, Tone, links, merge_styles, participants, re
 actions!(rename, [CancelRename]);
 
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("escape", CancelRename, Some("Rename > Input"))]);
+    cx.bind_keys([
+        KeyBinding::new("escape", CancelRename, Some("Rename > Input")),
+        KeyBinding::new("escape", CancelRename, Some("Rename")),
+    ]);
 }
 
 /// Where a freshly opened tab lands.
@@ -128,6 +133,14 @@ struct Row {
 }
 
 impl Row {
+    /// Somebody said something, in contrast to labels, pushes and the like.
+    fn speaks(&self) -> bool {
+        match self.kind {
+            RowKind::Speech => true,
+            RowKind::Note { .. } => self.text.is_some() || !self.inline.is_empty(),
+        }
+    }
+
     /// With the comments on the code, because a review often consists of nothing else.
     fn message(&self) -> Message {
         let mut parts = vec![self.source.trim().to_owned()];
@@ -303,7 +316,59 @@ pub struct IssueView {
     /// The commit that was newest when the merge was asked for. Set while that question is open.
     merging: Option<String>,
     merge_style: Option<&'static str>,
+    areas: Areas,
+    walk: Walk,
+    diff_walk: Walk,
+    /// The row of the diff that the arrow keys have reached. Tab would take forever from line to
+    /// line, so it only stops here and at the start of every change.
+    cursor: Option<usize>,
+    /// The line in that row, to find it again when rows come and go above it.
+    cursor_line: Option<LineRef>,
+    /// The comment whose buttons are in `areas.delete` and `areas.confirm`.
+    deleting: Option<i64>,
+    /// Of the ways to merge, in their order.
+    merge_choices: [FocusHandle; 5],
     _subscriptions: Vec<Subscription>,
+}
+
+/// Parts of the tab, to go there with F6 and to have a place for the focus when its control is gone.
+struct Areas {
+    head: Area,
+    reply: Area,
+    side: Area,
+    names: Area,
+    commits: Area,
+    /// Around the field for a comment on a line.
+    line: Area,
+    title: Area,
+    wip: Area,
+    merge_button: Area,
+    merge: Area,
+    delete: Area,
+    confirm: Area,
+    /// In the one picker that is open.
+    emoji: Area,
+}
+
+impl Areas {
+    fn new(cx: &mut App) -> Self {
+        let mut area = || Area::new(cx);
+        Self {
+            head: area(),
+            reply: area(),
+            side: area(),
+            names: area(),
+            commits: area(),
+            line: area(),
+            title: area(),
+            wip: area(),
+            merge_button: area(),
+            merge: area(),
+            delete: area(),
+            confirm: area(),
+            emoji: area(),
+        }
+    }
 }
 
 /// How many entries are read in one go before the click. More would make the mouse stutter.
@@ -427,6 +492,20 @@ impl IssueView {
             }
         }));
         let place = Place::new(&client, &me, &subject.repo, subject.number);
+        let list = ListState::new(0, ListAlignment::Top, px(800.));
+        let diff_list = ListState::new(0, ListAlignment::Top, px(600.));
+        let view = cx.weak_entity();
+        let walk = Walk::new(
+            &list,
+            move |index, cx| view.upgrade().is_some_and(|view| view.read(cx).row_stops(index)),
+            cx,
+        );
+        let view = cx.weak_entity();
+        let diff_walk = Walk::new(
+            &diff_list,
+            move |index, cx| view.upgrade().is_some_and(|view| view.read(cx).diff_row_stops(index)),
+            cx,
+        );
         Self {
             reactions: HashMap::new(),
             reacting: HashSet::new(),
@@ -445,16 +524,16 @@ impl IssueView {
             jump: None,
             highlight: None,
             rows: Vec::new(),
-            list: ListState::new(0, ListAlignment::Top, px(800.)),
+            list,
             files: None,
             files_load: None,
             colours: None,
             files_coming: false,
             files_stale: false,
+            diff_list,
             seen: String::new(),
             tries: (String::new(), 0),
             files_error: None,
-            diff_list: ListState::new(0, ListAlignment::Top, px(600.)),
             hidden: place.load_hidden(),
             show_hidden: false,
             review: Review::get(cx),
@@ -473,9 +552,95 @@ impl IssueView {
             renaming: None,
             merging: None,
             merge_style: None,
+            areas: Areas::new(cx),
+            walk,
+            diff_walk,
+            cursor: None,
+            cursor_line: None,
+            deleting: None,
+            merge_choices: std::array::from_fn(|_| cx.focus_handle()),
             place,
             _subscriptions,
         }
+    }
+
+    /// The parts that are on screen, in their order.
+    pub fn areas(&self) -> Vec<Area> {
+        let (areas, wide) = (&self.areas, Self::wide());
+        let mut all = vec![areas.head.clone()];
+        let Some(details) = &self.details else { return all };
+        match self.page {
+            Page::Conversation => {
+                all.extend([self.walk.area.clone(), areas.reply.clone()]);
+                if wide && details.checks.iter().any(|check| !check.target_url.is_empty()) {
+                    all.push(areas.side.clone());
+                }
+            }
+            Page::Files if matches!(self.files, Some(Ok(_))) => {
+                all.extend(wide.then(|| areas.names.clone()));
+                all.push(self.diff_walk.area.clone());
+            }
+            Page::Commits if matches!(self.commits, Some(Ok(_))) => all.push(areas.commits.clone()),
+            _ => {}
+        }
+        all
+    }
+
+    /// A comment on a line goes on when the mouse has scrolled it away and back.
+    pub fn keeps_focus(&self, window: &Window, cx: &App) -> bool {
+        self.line_composer.focus_handle(cx).is_focused(window) && self.shows_line_field()
+    }
+
+    /// Whether the field for a comment on a line has a place, on screen or scrolled away.
+    fn shows_line_field(&self) -> bool {
+        let Some(Ok(state)) = self.files.as_ref().filter(|_| self.page == Page::Files) else { return false };
+        state.rows.contains(&DiffRow::Compose)
+    }
+
+    /// Room for a column beside the page.
+    fn wide() -> bool {
+        super::ROOM.load(std::sync::atomic::Ordering::Relaxed) > 760
+    }
+
+    /// Whether an entry of the conversation has anything to press.
+    fn row_stops(&self, index: usize) -> bool {
+        self.rows.get(index).is_some_and(|row| row.speaks() || !row.links.is_empty())
+    }
+
+    fn diff_row_stops(&self, index: usize) -> bool {
+        let Some(Ok(state)) = &self.files else { return false };
+        match state.rows.get(index) {
+            Some(DiffRow::Line(_, _, line)) => *line == 0 || self.cursor == Some(index),
+            Some(&DiffRow::Hunk(file, hunk)) => {
+                self.review.hide_by_hand && state.sights[file][hunk] == Sight::Shown
+            }
+            Some(DiffRow::Note(_)) | None => false,
+            Some(_) => true,
+        }
+    }
+
+    /// To the line above or below, past everything that is no line.
+    fn step_line(&mut self, from: usize, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Ok(state)) = &self.files else { return };
+        let is_line = |index: &usize| matches!(state.rows[*index], DiffRow::Line(..));
+        // Somebody may press faster than the list is drawn.
+        let from = self.diff_walk.target().unwrap_or(from).min(state.rows.len().saturating_sub(1));
+        let next =
+            if down { (from + 1..state.rows.len()).find(is_line) } else { (0..from).rev().find(is_line) };
+        if let Some(next) = next {
+            self.go_to_line(next, window, cx);
+        }
+    }
+
+    fn go_to_line(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.cursor = Some(index);
+        if let Some(Ok(state)) = &self.files
+            && let Some(&DiffRow::Line(file, hunk, line)) = state.rows.get(index)
+        {
+            self.cursor_line = Some(line_ref(&state.files[file], hunk, line));
+        }
+        self.diff_walk.go(index, true, window);
+        cx.notify();
     }
 
     /// The colours of the code belong to the theme it was read with.
@@ -993,6 +1158,7 @@ impl IssueView {
             }
         }
         state.rows = rows;
+        self.cursor = self.cursor_line.as_ref().and_then(|line| row_of(state, line));
     }
 
     /// Hide changes that need no review, or bring them back.
@@ -1020,14 +1186,55 @@ impl IssueView {
         cx.notify();
     }
 
+    /// The same for a button, which is gone after that. The focus goes to what took its place,
+    /// because the button to undo it is there.
+    fn press_hide(
+        &mut self,
+        file: usize,
+        hunks: std::ops::RangeInclusive<usize>,
+        head: &str,
+        hide: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (first, whole) = (*hunks.start(), hunks.end() > hunks.start());
+        self.hide(file, hunks, head, hide, cx);
+        if let Some(Ok(state)) = &self.files
+            && state.head == head
+            && self.diff_walk.area.has_focus(window, cx)
+        {
+            let index = state.rows.iter().position(|row| match *row {
+                DiffRow::File(f) => whole && hide && f == file,
+                DiffRow::Hidden(f, from, to) => f == file && (from..=to).contains(&first),
+                DiffRow::Hunk(f, hunk) => f == file && hunk == first,
+                _ => false,
+            });
+            if let Some(index) = index {
+                self.diff_walk.go(index, true, window);
+            }
+        }
+    }
+
     fn write_on_line(&mut self, line: Option<LineRef>, window: &mut Window, cx: &mut Context<Self>) {
-        self.line = line;
+        let before = std::mem::replace(&mut self.line, line);
         self.work.forget(|what| what == Send::Line);
         self.rebuild_diff(cx);
-        self.reload_stale_files(cx);
         if self.line.is_some() {
             self.line_composer.update(cx, |composer, cx| composer.focus(window, cx));
+        } else if self.line_composer.focus_handle(cx).is_focused(window)
+            || self.areas.line.has_focus(window, cx)
+            || self.diff_walk.area.is_focused(window)
+        {
+            self.diff_walk.area.focus(window, cx);
+            // Back to the line it was about, unless somebody has scrolled on from there.
+            let (first, last) = self.diff_walk.visible();
+            let index = before.zip(self.files.as_ref().and_then(|files| files.as_ref().ok()));
+            let index = index.and_then(|(before, state)| row_of(state, &before));
+            if let Some(index) = index.filter(|index| (first..=last).contains(index)) {
+                self.go_to_line(index, window, cx);
+            }
         }
+        self.reload_stale_files(cx);
         cx.notify();
     }
 
@@ -1079,7 +1286,15 @@ impl IssueView {
         self.images = images;
         self.composer.update(cx, |input, cx| input.set_value(body, window, cx));
         self.work.forget(Send::at_field);
+        self.back_to_composer(window, cx);
         cx.notify();
+    }
+
+    /// The button that was pressed goes off or away. The text field beside it stays.
+    fn back_to_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.areas.reply.has_focus(window, cx) {
+            self.composer.update(cx, |input, cx| input.focus(window, cx));
+        }
     }
 
     fn save_comment(&mut self, mut body: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -1087,6 +1302,7 @@ impl IssueView {
         let mut id = self.editing;
         let mut images = self.images.clone();
         let original = self.composer.read(cx).value().to_string();
+        self.back_to_composer(window, cx);
         self.work = Work::Running(Send::Comment);
         cx.notify();
         let job = cx.background_executor().spawn(async move {
@@ -1212,6 +1428,11 @@ impl IssueView {
         let seen = self.seen();
         // Not the newest one: the server has to refuse what nobody has looked at.
         let head = self.merging.clone();
+        match what {
+            Send::Merge(_) => {}
+            Send::Line => self.line_composer.update(cx, |input, cx| input.focus(window, cx)),
+            _ => self.back_to_composer(window, cx),
+        }
         self.work = Work::Running(what);
         cx.notify();
         let job = cx.background_executor().spawn(async move {
@@ -1249,7 +1470,7 @@ impl IssueView {
                             let done = take_out(&this.line_composer, &typed, window, cx);
                             // Somebody may be writing about another line by now.
                             if done && this.line == about {
-                                this.line = None;
+                                this.write_on_line(None, window, cx);
                             }
                         } else if !matches!(what, Send::Merge(_)) {
                             take_out(&this.composer, &typed, window, cx);
@@ -1274,7 +1495,12 @@ impl IssueView {
                         this.refresh(cx);
                         cx.emit(IssueEvent::Changed);
                     }
-                    Err(error) => this.work = Work::Failed(what, format!("{error:#}").into()),
+                    Err(error) => {
+                        this.work = Work::Failed(what, format!("{error:#}").into());
+                        if this.areas.merge.is_focused(window) {
+                            this.areas.merge.enter(window, cx);
+                        }
+                    }
                 }
                 cx.emit(IssueEvent::Answered);
                 cx.notify();
@@ -1290,9 +1516,9 @@ impl IssueView {
             input.set_value(title, window, cx);
             input.focus(window, cx);
         });
-        let enter = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
+        let enter = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
-                this.rename(cx);
+                this.rename(window, cx);
             }
         });
         self.renaming = Some((input, enter));
@@ -1300,37 +1526,50 @@ impl IssueView {
         cx.notify();
     }
 
-    fn stop_rename(&mut self, cx: &mut Context<Self>) {
+    fn stop_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.areas.title.has_focus(window, cx) {
+            self.areas.title.enter(window, cx);
+        }
         self.renaming = None;
         self.work.forget(|what| what == Send::Title);
         cx.notify();
     }
 
-    fn rename(&mut self, cx: &mut Context<Self>) {
+    fn rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((input, _)) = &self.renaming else { return };
         let title = input.read(cx).value().to_string();
         if title.trim() == self.subject.title.trim() {
-            return self.stop_rename(cx);
+            return self.stop_rename(window, cx);
         }
-        self.change_title(move |client, repo, number| client.rename(repo, number, &title), cx);
+        let from = self.areas.title.clone();
+        self.change_title(from, move |client, repo, number| client.rename(repo, number, &title), window, cx);
     }
 
+    /// `from` has the button. It keeps the focus while the button is off.
     fn change_title(
         &mut self,
+        from: Area,
         work: impl FnOnce(&Client, &str, u64) -> anyhow::Result<Issue> + std::marker::Send + 'static,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.work.runs() {
             return;
         }
         self.work = Work::Running(Send::Title);
+        if from.has_focus(window, cx) {
+            from.focus(window, cx);
+        }
         cx.notify();
         let (client, repo, number) = (self.client.clone(), self.subject.repo.clone(), self.subject.number);
         let job = cx.background_executor().spawn(async move { work(&client, &repo, number) });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.work = Work::Idle;
+                if from.has_focus(window, cx) {
+                    if result.is_ok() { &this.areas.title } else { &from }.enter(window, cx);
+                }
                 match result {
                     Ok(issue) => {
                         this.renaming = None;
@@ -1359,24 +1598,29 @@ impl IssueView {
         if let Some((input, _)) = &self.renaming {
             return h_flex()
                 .key_context("Rename")
-                .on_action(cx.listener(|this, _: &CancelRename, _, cx| this.stop_rename(cx)))
+                .on_action(cx.listener(|this, _: &CancelRename, window, cx| this.stop_rename(window, cx)))
                 .flex_1()
                 .min_w_0()
                 .gap(px(8.))
-                .child(div().flex_1().min_w_0().child(Input::new(input).disabled(self.work.runs())))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(input).disabled(self.work.runs()).aria_label(t("Titel", "Title"))),
+                )
                 .child(
                     button("rename-save")
                         .primary()
                         .label(t("Speichern", "Save"))
                         .loading(self.work.is(|what| what == Send::Title))
                         .disabled(self.work.runs())
-                        .on_click(cx.listener(|this, _, _, cx| this.rename(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.rename(window, cx))),
                 )
                 .child(
                     button("rename-cancel")
                         .ghost()
                         .label(t("Abbrechen", "Cancel"))
-                        .on_click(cx.listener(|this, _, _, cx| this.stop_rename(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.stop_rename(window, cx))),
                 );
         }
         h_flex()
@@ -1403,6 +1647,7 @@ impl IssueView {
                         .size(px(28.))
                         .icon(menu_icon("pencil"))
                         .tooltip(t("Umbenennen", "Rename"))
+                        .accessibility_label(t("Umbenennen", "Rename"))
                         .on_click(cx.listener(|this, _, window, cx| this.start_rename(window, cx))),
                 )
             })
@@ -1437,7 +1682,7 @@ impl IssueView {
                     .gap(px(8.))
                     // The icon at the end is above the end of the tabs, and its button goes past that.
                     .mr(px(-6.))
-                    .child(self.title(may_edit, cx))
+                    .child(self.areas.title.wrap(self.title(may_edit, cx)))
                     // The buttons keep their places while the title is written: a double click on "Save"
                     // must not land on the one that starts an agent.
                     .when(wide, |this| {
@@ -1465,27 +1710,26 @@ impl IssueView {
                         )
                     })
                     .when(self.subject.state == State::Draft && may_edit, |this| {
-                        this.child(
-                            button("remove-wip")
-                                .label(t("WIP entfernen", "Remove WIP"))
-                                .tooltip(t(
-                                    "Kein Entwurf mehr: nimmt „WIP:“ aus dem Titel",
-                                    "No longer a draft: takes “WIP:” out of the title",
-                                ))
-                                .loading(self.work.is(|what| what == Send::Title) && !renaming)
-                                .disabled(self.work.runs() || renaming)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.change_title(Client::remove_wip, cx);
-                                })),
-                        )
+                        let button = button("remove-wip")
+                            .label(t("WIP entfernen", "Remove WIP"))
+                            .tooltip(t(
+                                "Kein Entwurf mehr: nimmt „WIP:“ aus dem Titel",
+                                "No longer a draft: takes “WIP:” out of the title",
+                            ))
+                            .loading(self.work.is(|what| what == Send::Title) && !renaming)
+                            .disabled(self.work.runs() || renaming)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let from = this.areas.wip.clone();
+                                this.change_title(from, Client::remove_wip, window, cx);
+                            }));
+                        this.child(self.areas.wip.wrap(div().flex_none().child(button)))
                     })
                     .when(mergeable, |this| {
-                        this.child(
-                            button("merge")
-                                .primary()
-                                .label(t("Mergen", "Merge"))
-                                .on_click(cx.listener(|this, _, _, cx| this.ask_to_merge(cx))),
-                        )
+                        let merge = button("merge")
+                            .primary()
+                            .label(t("Mergen", "Merge"))
+                            .on_click(cx.listener(|this, _, window, cx| this.ask_to_merge(window, cx)));
+                        this.child(self.areas.merge_button.wrap(div().flex_none().child(merge)))
                     })
                     .child(
                         Button::new("share")
@@ -1493,6 +1737,7 @@ impl IssueView {
                             .size(px(28.))
                             .icon(menu_icon("share-android"))
                             .tooltip(t("Teilen und öffnen", "Share and open"))
+                            .accessibility_label(t("Teilen und öffnen", "Share and open"))
                             .dropdown_menu_with_anchor(Anchor::TopRight, move |this, _, _| {
                                 subject_menu(this, &menu)
                             }),
@@ -1516,13 +1761,15 @@ impl IssueView {
                             .child(state_text),
                     )
                     .child(
-                        div()
-                            .id("repo")
+                        Press::new("repo", format!("{} {repo}", t("Repository öffnen:", "Open repository:")))
                             .min_w_0()
-                            .truncate()
-                            .cursor_pointer()
+                            .px(px(4.))
+                            .mx(px(-4.))
+                            .rounded(px(4.))
                             .hover(|style| style.text_color(c(p().text)))
-                            .child(format!("{repo} #{}", self.subject.number))
+                            .child(
+                                div().min_w_0().truncate().child(format!("{repo} #{}", self.subject.number)),
+                            )
                             .on_click(move |_, window, cx| {
                                 let subject =
                                     Subject { title: repo.clone(), repo: repo.clone(), ..Subject::default() };
@@ -1554,11 +1801,16 @@ impl IssueView {
     }
 
     /// Opens the question, or closes it again.
-    fn ask_to_merge(&mut self, cx: &mut Context<Self>) {
+    fn ask_to_merge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Not simply the newest commit: more may have been pushed since somebody looked.
         self.merging = if self.merging.is_some() { None } else { Some(self.seen()) };
         self.work.forget(|what| matches!(what, Send::Merge(_)));
         self.catch_up(cx);
+        if self.merging.is_some() {
+            self.areas.merge.enter(window, cx);
+        } else if self.areas.head.has_focus(window, cx) {
+            self.areas.merge_button.enter(window, cx);
+        }
         cx.notify();
     }
 
@@ -1571,98 +1823,146 @@ impl IssueView {
             .merge_style
             .or_else(|| styles.iter().map(|(id, _)| *id).find(|id| *id == details.repo.default_merge_style))
             .or_else(|| styles.first().map(|(id, _)| *id));
+        let all: Vec<&'static str> = styles.iter().map(|(id, _)| *id).collect();
+        let choose = {
+            let now = all.iter().position(|id| Some(*id) == chosen).unwrap_or(0);
+            let handles = self.merge_choices.clone();
+            Rc::new(move |this: &mut Self, by: isize, window: &mut Window, cx: &mut Context<Self>| {
+                let next = (now as isize + by).rem_euclid(all.len().max(1) as isize) as usize;
+                if let Some(id) = all.get(next) {
+                    this.merge_style = Some(*id);
+                    handles[next].focus(window, cx);
+                    cx.notify();
+                }
+            })
+        };
+        let choose_back = choose.clone();
         let failing = details
             .checks
             .iter()
             .filter(|check| matches!(check.status.as_str(), "failure" | "error"))
             .count();
         Some(
-            v_flex()
-                // Together the padding of the header, so its text is below the title.
-                .mx(px(6.))
-                .mt(px(12.))
-                .p(px(10.))
-                .gap(px(12.))
-                .rounded(px(8.))
-                .bg(c(p().raised))
-                .child(format!("{} {} {}", pull.head.label, t("mergen in", "into"), pull.base.label))
-                .when(!pull.mergeable, |this| {
-                    this.child(error_line(t(
-                        "Es gibt Konflikte, oder der Server prüft noch. So lässt sich das nicht mergen.",
-                        "There are conflicts, or the server is still checking. This cannot be merged yet.",
-                    )))
-                })
-                .when(pull.head.sha != *head, |this| {
-                    this.child(error_line(if self.line.is_some() {
-                        // The diff does not change under that comment.
-                        t(
-                            "Inzwischen wurde gepusht. Schließ erst den Kommentar an der Zeile, dann kommen die neuen Änderungen.",
-                            "Something was pushed meanwhile. Close the comment on the line first, then the new changes appear.",
-                        )
-                    } else { t(
-                        "Inzwischen wurde gepusht. Schau dir die Änderungen an und öffne das Mergen neu.",
-                        "Something was pushed meanwhile. Look at the changes and open the merge again.",
-                    ) }))
-                })
-                .when(failing > 0, |this| {
-                    this.child(error_line(match failing {
-                        1 => t("Ein Check ist fehlgeschlagen.", "One check has failed.").to_owned(),
-                        _ => format!("{failing} {}", t("Checks sind fehlgeschlagen.", "checks have failed.")),
+            self.areas.merge.wrap(
+                v_flex()
+                    .id("merge-bar")
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            cx.stop_propagation();
+                            this.ask_to_merge(window, cx);
+                        }
                     }))
-                })
-                .child(h_flex().flex_wrap().gap(px(16.)).children(styles.into_iter().map(|(id, label)| {
-                    let active = chosen == Some(id);
-                    h_flex()
-                        .id(id)
-                        .gap(px(8.))
-                        .cursor_pointer()
-                        .text_color(c(if active { p().text } else { p().text_muted }))
-                        .child(
-                            div()
-                                .size(px(14.))
-                                .rounded_full()
-                                .border_1()
-                                .border_color(c(if active { p().accent } else { p().text_faint }))
-                                .when(active, |this| this.border_4()),
-                        )
-                        .child(label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.merge_style = Some(id);
-                            cx.notify();
+                    // Together the padding of the header, so its text is below the title.
+                    .mx(px(6.))
+                    .mt(px(12.))
+                    .p(px(10.))
+                    .gap(px(12.))
+                    .rounded(px(8.))
+                    .bg(c(p().raised))
+                    .child(format!("{} {} {}", pull.head.label, t("mergen in", "into"), pull.base.label))
+                    .when(!pull.mergeable, |this| {
+                        this.child(error_line(t(
+                    "Es gibt Konflikte, oder der Server prüft noch. So lässt sich das nicht mergen.",
+                    "There are conflicts, or the server is still checking. This cannot be merged yet.",
+                )))
+                    })
+                    .when(pull.head.sha != *head, |this| {
+                        this.child(error_line(if self.line.is_some() {
+                            // The diff does not change under that comment.
+                            t(
+                                "Inzwischen wurde gepusht. Schließ erst den Kommentar an der Zeile, dann kommen die neuen Änderungen.",
+                                "Something was pushed meanwhile. Close the comment on the line first, then the new changes appear.",
+                            )
+                        } else {
+                            t(
+                                "Inzwischen wurde gepusht. Schau dir die Änderungen an und öffne das Mergen neu.",
+                                "Something was pushed meanwhile. Look at the changes and open the merge again.",
+                            )
                         }))
-                })))
-                .child(
-                    h_flex()
-                        .gap(px(8.))
-                        .when_some(chosen, |this, style| {
-                            this.child(
-                                Button::new("merge-now")
-                                    .primary()
+                    })
+                    .when(failing > 0, |this| {
+                        this.child(error_line(match failing {
+                            1 => t("Ein Check ist fehlgeschlagen.", "One check has failed.").to_owned(),
+                            _ => format!(
+                                "{failing} {}",
+                                t("Checks sind fehlgeschlagen.", "checks have failed.")
+                            ),
+                        }))
+                    })
+                    .child(
+                        // One stop for all of them, as usual: the arrow keys choose.
+                        h_flex()
+                            .id("merge-styles")
+                            .role(Role::RadioGroup)
+                            .aria_label(t("Art des Merges", "How to merge"))
+                            .key_context("Arrows")
+                            .on_action(
+                                cx.listener(move |this, _: &RowDown, window, cx| choose(this, 1, window, cx)),
+                            )
+                            .on_action(cx.listener(move |this, _: &RowUp, window, cx| {
+                                choose_back(this, -1, window, cx)
+                            }))
+                            .flex_wrap()
+                            .gap(px(16.))
+                            .children(styles.into_iter().enumerate().map(|(index, (id, label))| {
+                                let active = chosen == Some(id);
+                                Press::new(id, label)
+                                    .role(Role::RadioButton)
+                                    .aria_toggled(if active { Toggled::True } else { Toggled::False })
+                                    .track(&self.merge_choices[index])
+                                    .tab_stop(active)
+                                    .px(px(5.))
+                                    .mx(px(-5.))
+                                    .rounded(px(4.))
+                                    .gap(px(8.))
+                                    .text_color(c(if active { p().text } else { p().text_muted }))
+                                    .child(
+                                        div()
+                                            .size(px(14.))
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(c(if active { p().accent } else { p().text_faint }))
+                                            .when(active, |this| this.border_4()),
+                                    )
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.merge_style = Some(id);
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .when_some(chosen, |this, style| {
+                                this.child(
+                                    Button::new("merge-now")
+                                        .primary()
+                                        .h(px(28.))
+                                        .px(px(12.))
+                                        .label(t("Jetzt mergen", "Merge now"))
+                                        .loading(self.work.is(|what| matches!(what, Send::Merge(_))))
+                                        .disabled(!self.may_merge())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.send(Send::Merge(style), window, cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("merge-cancel")
+                                    .ghost()
                                     .h(px(28.))
                                     .px(px(12.))
-                                    .label(t("Jetzt mergen", "Merge now"))
-                                    .loading(self.work.is(|what| matches!(what, Send::Merge(_))))
-                                    .disabled(!self.may_merge())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.send(Send::Merge(style), window, cx);
-                                    })),
-                            )
-                        })
-                        .child(
-                            Button::new("merge-cancel")
-                                .ghost()
-                                .h(px(28.))
-                                .px(px(12.))
-                                .label(t("Abbrechen", "Cancel"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.merging = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .when_some(self.work.error(|what| matches!(what, Send::Merge(_))), |this, error| {
-                    this.child(error_line(error))
-                }),
+                                    .label(t("Abbrechen", "Cancel"))
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.ask_to_merge(window, cx)),
+                                    ),
+                            ),
+                    )
+                    .when_some(self.work.error(|what| matches!(what, Send::Merge(_))), |this, error| {
+                        this.child(error_line(error))
+                    }),
+            ),
         )
     }
 
@@ -1704,6 +2004,29 @@ impl IssueView {
             let selected = text.as_ref().map(|text| text.read(cx).selected_text()).unwrap_or_default();
             message_menu(menu, &spot, &selected)
         }
+    }
+
+    /// The button for that menu, for everybody who has no right mouse button at hand. It also has
+    /// the links of the text, which only the mouse gets to otherwise.
+    fn more_button(
+        &self,
+        id: (&'static str, u64),
+        message: Message,
+        text: Option<&Entity<TextViewState>>,
+        source: &str,
+    ) -> impl IntoElement + use<> {
+        let (name, source) = (message.login.clone(), source.to_owned());
+        let (base, repo) = (self.client.base.clone(), self.subject.repo.clone());
+        let menu = self.menu_of(message, text);
+        Press::icon_box(id, format!("{} {name}", t("Menü der Nachricht von", "Menu of the message by")))
+            .h(px(22.))
+            .child(icon("kebab-horizontal"))
+            .keys_only()
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |this, window, cx| {
+                let links = crate::links::links(&prepare(&source, &base, &repo));
+                let this = menu(this, window, cx);
+                if links.is_empty() { this } else { link_menu(this.separator(), &links).scrollable(true) }
+            })
     }
 
     fn react(&mut self, id: i64, name: Option<&'static str>, cx: &mut Context<Self>) {
@@ -1761,25 +2084,27 @@ impl IssueView {
         let items = self.reactions.get(&id).map(Vec::as_slice).unwrap_or_default();
         let mine =
             REACTIONS.map(|(name, _)| items.iter().any(|r| r.content == name && r.user.login == self.me));
+        let (emoji, inside) = (self.areas.emoji.clone(), self.areas.emoji.clone());
         let picker = Popover::new(("reactions", id as u64))
             .anchor(Anchor::TopRight)
+            .on_open_change(move |open, window, cx| {
+                if *open {
+                    emoji.enter(window, cx);
+                }
+            })
             .trigger(
-                Button::new(("smile", id as u64))
-                    .invisible()
-                    .group_hover("message", |style| style.visible())
-                    .ghost()
+                Press::icon(("smile", id as u64), "smiley", t("Reagieren", "Add reaction"))
+                    .size(px(26.))
                     .h(px(22.))
-                    .px(px(5.))
-                    .child(icon("smiley"))
-                    .tooltip(t("Reagieren", "Add reaction"))
-                    .disabled(busy),
+                    .shy("message"),
             )
             .content(move |_, _, cx| {
-                v_flex().children((0..2).map(|row| {
+                let rows = v_flex().id("emoji").key_context("Buttons").children((0..2).map(|row| {
                     h_flex().children((row * 4..row * 4 + 4).map(|i| {
                         let (name, emoji) = REACTIONS[i];
                         let view = view.clone();
                         Button::new(name)
+                            .accessibility_label(name)
                             .ghost()
                             .size(px(38.))
                             .p_0()
@@ -1790,7 +2115,8 @@ impl IssueView {
                                 let _ = view.update(cx, |this, cx| this.react(id, Some(name), cx));
                             }))
                     }))
-                }))
+                }));
+                inside.trap(rows)
             });
         h_flex()
             // The padding of the first button, for when this is on a line of its own.
@@ -1811,7 +2137,8 @@ impl IssueView {
                         .label(label)
                         .tooltip(users.join(", "))
                         .selected(mine[i])
-                        .disabled(busy)
+                        // Not off, because that would take the focus away from it.
+                        .when(busy, |this| this.opacity(0.5))
                         .on_click(cx.listener(move |this, _, _, cx| this.react(id, Some(name), cx))),
                 )
             }))
@@ -1826,10 +2153,7 @@ impl IssueView {
         let row = &self.rows[index];
         let time = meta(ago(row.time));
         let name = div().font_weight(FontWeight::SEMIBOLD).child(row.user.login.clone());
-        let speech = match row.kind {
-            RowKind::Speech => true,
-            RowKind::Note { .. } => row.text.is_some() || !row.inline.is_empty(),
-        };
+        let speech = row.speaks();
         let line = h_flex()
             .flex_wrap()
             .gap_x(px(6.))
@@ -1842,11 +2166,13 @@ impl IssueView {
             })
             .children(row.links.iter().enumerate().map(|(nth, link)| {
                 let url = SharedString::from(link.url.clone());
-                div()
-                    .id(("link", nth))
+                Press::new(("link", nth), link.label.clone())
+                    .role(Role::Link)
                     .max_w_full()
+                    .px(px(3.))
+                    .mx(px(-3.))
+                    .rounded(px(3.))
                     .text_color(c(p().accent_text))
-                    .cursor_pointer()
                     .hover(|style| style.underline())
                     .child(link.label.clone())
                     .on_click(move |_, window, cx| {
@@ -1875,17 +2201,21 @@ impl IssueView {
             |line| {
                 let button = |key: &'static str| Button::new((key, id as u64)).ghost().h(px(22.)).px(px(6.));
                 if self.confirm_delete == Some(id) {
-                    line.child(button("cancel-delete").label(t("Abbrechen", "Cancel")).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.confirm_delete = None;
-                            cx.notify()
-                        },
-                    )))
-                    .child(
-                        button("confirm-delete")
-                            .label(t("Endgültig löschen", "Confirm delete"))
-                            .on_click(cx.listener(move |this, _, _, cx| this.delete_comment(id, cx))),
-                    )
+                    let buttons = h_flex()
+                        .gap(px(6.))
+                        .child(button("cancel-delete").label(t("Abbrechen", "Cancel")).on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.confirm_delete = None;
+                                this.areas.delete.enter(window, cx);
+                                cx.notify()
+                            },
+                        )))
+                        .child(
+                            button("confirm-delete")
+                                .label(t("Endgültig löschen", "Confirm delete"))
+                                .on_click(cx.listener(move |this, _, _, cx| this.delete_comment(id, cx))),
+                        );
+                    line.child(self.areas.confirm.wrap(buttons))
                 } else {
                     let source = row.source.clone();
                     line.child(button("edit").label(t("Bearbeiten", "Edit")).on_click(cx.listener(
@@ -1904,17 +2234,28 @@ impl IssueView {
                             cx.notify();
                         },
                     )))
-                    .child(button("delete").label(t("Löschen", "Delete")).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.confirm_delete = Some(id);
-                            cx.notify()
-                        }),
-                    ))
+                    .child({
+                        let delete =
+                            div().flex_none().child(button("delete").label(t("Löschen", "Delete")).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.confirm_delete = Some(id);
+                                    this.deleting = Some(id);
+                                    // Enter a second time must not delete it.
+                                    this.areas.confirm.enter(window, cx);
+                                    cx.notify()
+                                }),
+                            ));
+                        if self.deleting == Some(id) { self.areas.delete.wrap(delete) } else { delete }
+                    })
                 }
             },
         );
         let line = line.when(matches!(row.kind, RowKind::Speech), |line| {
             line.child(div().flex_1()).child(self.reaction_bar(id, cx))
+        });
+        let line = line.when(speech, |line| {
+            line.when(!matches!(row.kind, RowKind::Speech), |line| line.child(div().flex_1()))
+                .child(self.more_button(("more", id as u64), row.message(), row.text.as_ref(), &row.source))
         });
         let highlighted = self.highlight == Some(row.id);
         let head = h_flex()
@@ -1924,7 +2265,7 @@ impl IssueView {
             .w_full()
             .gap(px(12.))
             .child(left)
-            .child(v_flex().flex_1().min_w_0().gap(px(6.)).child(line).when_some(
+            .child(v_flex().flex_1().min_w_0().gap(px(6.)).child(Seen::new("line", line)).when_some(
                 row.text.as_ref(),
                 |this, text| {
                     this.child(
@@ -1948,7 +2289,7 @@ impl IssueView {
         };
         // Comments on the code are beside the head and not in it, because menus inside each other
         // would all open.
-        v_flex()
+        let whole = v_flex()
             .w_full()
             .px(px(16.))
             .pb(px(if speech { 14. } else { 10. }))
@@ -1975,13 +2316,21 @@ impl IssueView {
                             .when(inline.mention, |this| this.child(mention_mark()))
                             .when(inline.comment.resolver.is_some(), |this| {
                                 this.child(meta(t("Erledigt", "Resolved")))
-                            }),
+                            })
+                            .child(div().flex_1())
+                            .child(self.more_button(
+                                ("code-more", inline.comment.id as u64),
+                                inline.message(),
+                                Some(&inline.text),
+                                &inline.comment.body,
+                            )),
                     )
                     .child(hunk_tail(&inline.comment.diff_hunk))
                     .child(div().px(px(14.)).py(px(10.)).child(markdown(&inline.text)))
                     .context_menu(self.menu_of(inline.message(), Some(&inline.text)))
             }))
-            .into_any_element()
+            .into_any_element();
+        self.walk.row(index, whole)
     }
 
     fn conversation(&self, wide: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -1997,16 +2346,20 @@ impl IssueView {
                     .min_w_0()
                     .h_full()
                     .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_h_0()
-                            .child(list(self.list.clone(), cx.processor(Self::row)).size_full().pt(px(12.)))
+                        self.walk
+                            .wrap(
+                                false,
+                                div().relative().flex_1().min_h_0().child(
+                                    list(self.list.clone(), cx.processor(Self::row)).size_full().pt(px(12.)),
+                                ),
+                            )
                             .vertical_scrollbar(&self.list),
                     )
                     .child(self.reply(cx)),
             )
-            .when(wide, |this| this.child(sidebar(details)))
+            .when(wide, |this| {
+                this.child(self.areas.side.wrap(div().flex_none().h_full().child(sidebar(details))))
+            })
             .into_any_element()
     }
 
@@ -2026,13 +2379,13 @@ impl IssueView {
         let simple = !editing && self.images.is_empty();
         let merged = self.subject.state == State::Merged;
         let button = |id: &'static str| Button::new(id).h(px(36.)).px(px(12.));
-        v_flex()
+        let reply = v_flex()
             .px(px(16.))
             .pt(px(6.))
             .pb(px(12.))
             .gap(px(8.))
             .when(!self.images.is_empty(), |panel| {
-                panel.child(h_flex().gap(px(8.)).id("pending-images").overflow_x_scroll().children(
+                panel.child(Scroller::row("pending-images").gap(px(8.)).children(
                     self.images.iter().enumerate().map(|(index, image)| {
                         let source: ImageSource = match image {
                             PendingImage::File(path) => path.clone().into(),
@@ -2051,25 +2404,29 @@ impl IssueView {
                             .border_1()
                             .border_color(c(p().border))
                             .child(
-                                div()
-                                    .id(("preview-image", index))
-                                    .size_full()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |_, _, window, cx| {
-                                        if let Some(image) = pending.preview(window, cx) {
-                                            cx.emit(IssueEvent::Preview(image));
-                                        }
-                                    }))
-                                    .child(
-                                        img(source)
-                                            .size_full()
-                                            .object_fit(ObjectFit::Contain)
-                                            .with_fallback(move || meta(name.clone()).into_any_element()),
-                                    ),
+                                Press::new(
+                                    ("preview-image", index),
+                                    format!("{} {name}", t("Bild ansehen:", "Look at the image:")),
+                                )
+                                .size_full()
+                                // Else the picture would lie on the ring.
+                                .p(px(3.))
+                                .rounded(px(7.))
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    if let Some(image) = pending.preview(window, cx) {
+                                        cx.emit(IssueEvent::Preview(image));
+                                    }
+                                }))
+                                .child(
+                                    img(source)
+                                        .size_full()
+                                        .object_fit(ObjectFit::Contain)
+                                        .with_fallback(move || meta(name.clone()).into_any_element()),
+                                ),
                             )
                             .child(
                                 div().absolute().top(px(3.)).right(px(3.)).child(
-                                    super::icon_button(
+                                    Press::icon(
                                         ("remove-image", index),
                                         "x",
                                         t("Bild entfernen", "Remove image"),
@@ -2078,8 +2435,11 @@ impl IssueView {
                                     .rounded_full()
                                     .bg(c(p().raised))
                                     .when(!sending, |button| {
-                                        button.on_click(cx.listener(move |this, _, _, cx| {
+                                        button.on_click(cx.listener(move |this, _, window, cx| {
                                             this.images.remove(index);
+                                            if index == this.images.len() {
+                                                this.back_to_composer(window, cx);
+                                            }
                                             cx.notify();
                                         }))
                                     }),
@@ -2128,6 +2488,7 @@ impl IssueView {
                                 .size(px(36.))
                                 .icon(menu_icon("kebab-horizontal"))
                                 .tooltip(t("Mehr", "More"))
+                                .accessibility_label(t("Mehr", "More"))
                                 .disabled(sending)
                                 .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
                                     let item = |label, what: Send| {
@@ -2158,7 +2519,8 @@ impl IssueView {
                                 }),
                         )
                     }),
-            )
+            );
+        self.areas.reply.wrap(reply)
     }
 
     fn files_page(&self, wide: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -2171,13 +2533,13 @@ impl IssueView {
             let (folder, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
             let sights = &state.sights[index];
             let nothing_left = !sights.is_empty() && sights.iter().all(|sight| sight.hidden());
-            h_flex()
-                .id(index)
+            Press::new(index, file.path.clone())
+                .w_full()
+                .flex_none()
                 .gap(px(8.))
                 .px(px(8.))
                 .py(px(5.))
                 .rounded(px(6.))
-                .cursor_pointer()
                 .hover(|style| style.bg(c(p().row_hover)))
                 .child(file_icon(file.change))
                 .child(
@@ -2195,10 +2557,13 @@ impl IssueView {
                             this.child(meta_box().truncate().child(folder.to_owned()))
                         }),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, event, window, cx| {
                     let Some(Ok(state)) = &this.files else { return };
                     if let Some(row) = state.rows.iter().position(|row| *row == DiffRow::File(index)) {
                         this.diff_list.scroll_to(ListOffset { item_ix: row, offset_in_item: px(0.) });
+                        if matches!(event, ClickEvent::Keyboard(_)) {
+                            this.diff_walk.go(row, true, window);
+                        }
                         cx.notify();
                     }
                 }))
@@ -2209,19 +2574,14 @@ impl IssueView {
             .min_h_0()
             .w_full()
             .when(wide, |this| {
-                this.child(
-                    v_flex()
-                        .id("file-names")
-                        .w(px(230.))
-                        .flex_none()
-                        .h_full()
-                        .px(px(8.))
-                        .py(px(10.))
-                        .border_r_1()
-                        .border_color(c(p().border))
-                        .overflow_y_scroll()
-                        .children(names),
-                )
+                let names = Scroller::new("file-names")
+                    .size_full()
+                    .px(px(8.))
+                    .py(px(10.))
+                    .border_r_1()
+                    .border_color(c(p().border))
+                    .children(names);
+                this.child(self.areas.names.rows(div().w(px(230.)).flex_none().h_full().child(names)))
             })
             .child(
                 v_flex()
@@ -2236,12 +2596,13 @@ impl IssueView {
                         this.child(error_line(format!("{why} {error}")).px(px(16.)).py(px(9.)))
                     })
                     .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .child(list(self.diff_list.clone(), cx.processor(Self::diff_row)).size_full())
+                        self.diff_walk
+                            .wrap(
+                                false,
+                                div().relative().flex_1().min_h_0().w_full().child(
+                                    list(self.diff_list.clone(), cx.processor(Self::diff_row)).size_full(),
+                                ),
+                            )
                             .vertical_scrollbar(&self.diff_list),
                     ),
             )
@@ -2249,6 +2610,11 @@ impl IssueView {
     }
 
     fn diff_row(&mut self, index: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let row = self.diff_row_inside(index, cx);
+        self.diff_walk.row(index, row)
+    }
+
+    fn diff_row_inside(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(Ok(state)) = &self.files else { return div().into_any_element() };
         match state.rows.get(index) {
             None => div().into_any_element(),
@@ -2261,7 +2627,7 @@ impl IssueView {
                     .gap(px(12.))
                     .child(meta(hidden_summary(count(Sight::Same), count(Sight::Done))))
                     .child(
-                        quiet_link(
+                        Press::quiet(
                             "show-hidden",
                             if self.show_hidden {
                                 t("Wieder ausblenden", "Hide again")
@@ -2277,24 +2643,25 @@ impl IssueView {
                     )
                     .into_any_element()
             }
-            Some(&DiffRow::Hidden(file, first, last)) => h_flex()
-                .id(("hidden", index))
-                .w_full()
-                .px(px(16.))
-                .py(px(7.))
-                .gap(px(8.))
-                .cursor_pointer()
-                .hover(|style| style.bg(c(p().raised)))
-                .child(icon("chevron-right"))
-                .child(
-                    meta(hidden_label(state, self.review, file, first, last)).flex_1().min_w_0().truncate(),
-                )
-                .child(meta(t("Anzeigen", "Show")).flex_none())
-                .on_click({
-                    let head = state.head.clone();
-                    cx.listener(move |this, _, _, cx| this.hide(file, first..=last, &head, false, cx))
+            Some(&DiffRow::Hidden(file, first, last)) => Press::new(
+                spot("hidden", &state.files[file], first_line(state, file, first)),
+                format!("{}: {}", hidden_label(state, self.review, file, first, last), t("Anzeigen", "Show")),
+            )
+            .w_full()
+            .px(px(16.))
+            .py(px(7.))
+            .gap(px(8.))
+            .hover(|style| style.bg(c(p().raised)))
+            .child(icon("chevron-right"))
+            .child(meta(hidden_label(state, self.review, file, first, last)).flex_1().min_w_0().truncate())
+            .child(meta(t("Anzeigen", "Show")).flex_none())
+            .on_click({
+                let head = state.head.clone();
+                cx.listener(move |this, _, window, cx| {
+                    this.press_hide(file, first..=last, &head, false, window, cx)
                 })
-                .into_any_element(),
+            })
+            .into_any_element(),
             Some(&DiffRow::File(file_index)) => {
                 let file = &state.files[file_index];
                 let collapsed = state.collapsed.contains(&file_index);
@@ -2303,14 +2670,29 @@ impl IssueView {
                 } else {
                     file.path.clone()
                 };
+                // The button fills the line, and what is to be seen lies on top of it. So the one
+                // that hides the file is beside it and not inside.
+                let fold = Press::new(spot("file", file, ""), name.clone())
+                    .aria_expanded(!collapsed)
+                    .absolute()
+                    .inset_0()
+                    .bg(c(p().raised))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(Ok(state)) = &mut this.files
+                            && !state.collapsed.remove(&file_index)
+                        {
+                            state.collapsed.insert(file_index);
+                        }
+                        this.rebuild_diff(cx);
+                        cx.notify();
+                    }));
                 let header = h_flex()
-                    .id(("file", file_index))
+                    .relative()
                     .w_full()
                     .px(px(16.))
                     .py(px(9.))
                     .gap(px(8.))
-                    .bg(c(p().raised))
-                    .cursor_pointer()
+                    .child(fold)
                     .child(icon(if collapsed { "chevron-right" } else { "chevron-down" }))
                     .child(file_icon(file.change))
                     .child(
@@ -2327,26 +2709,17 @@ impl IssueView {
                         |this| {
                             let (last, head) = (file.hunks.len() - 1, state.head.clone());
                             this.child(
-                                quiet_link(("hide-file", file_index), t("Ausblenden", "Hide")).on_click(
-                                    cx.listener(move |this, _, _, cx| {
+                                Press::quiet(spot("hide-file", file, ""), t("Ausblenden", "Hide")).on_click(
+                                    cx.listener(move |this, _, window, cx| {
                                         // The header itself folds the file.
                                         cx.stop_propagation();
-                                        this.hide(file_index, 0..=last, &head, true, cx);
+                                        this.press_hide(file_index, 0..=last, &head, true, window, cx);
                                     }),
                                 ),
                             )
                         },
                     )
-                    .when(!file.binary, |this| this.child(diff_size(file.added, file.removed)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(Ok(state)) = &mut this.files
-                            && !state.collapsed.remove(&file_index)
-                        {
-                            state.collapsed.insert(file_index);
-                        }
-                        this.rebuild_diff(cx);
-                        cx.notify();
-                    }));
+                    .when(!file.binary, |this| this.child(diff_size(file.added, file.removed)));
                 // The list measures its rows without their margins, so space goes inside.
                 div().w_full().when(index > 0, |this| this.pt(px(20.))).child(header).into_any_element()
             }
@@ -2359,6 +2732,7 @@ impl IssueView {
             .into_any_element(),
             Some(&DiffRow::Hunk(file, hunk)) => {
                 let (at, sight) = (hunk, state.sights[file][hunk]);
+                let id = spot("hide-hunk", &state.files[file], first_line(state, file, hunk));
                 let hunk = &state.files[file].hunks[hunk];
                 h_flex()
                     .w_full()
@@ -2379,16 +2753,14 @@ impl IssueView {
                         .truncate(),
                     )
                     .child(match sight {
-                        Sight::Shown if self.review.hide_by_hand => {
-                            quiet_link(("hide-hunk", index), t("Ausblenden", "Hide"))
-                                .on_click({
-                                    let head = state.head.clone();
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.hide(file, at..=at, &head, true, cx)
-                                    })
+                        Sight::Shown if self.review.hide_by_hand => Press::quiet(id, t("Ausblenden", "Hide"))
+                            .on_click({
+                                let head = state.head.clone();
+                                cx.listener(move |this, _, window, cx| {
+                                    this.press_hide(file, at..=at, &head, true, window, cx)
                                 })
-                                .into_any_element()
-                        }
+                            })
+                            .into_any_element(),
                         Sight::Shown | Sight::Pinned => div().into_any_element(),
                         Sight::Same => meta(t("Gleiche Änderung", "Same change")).into_any_element(),
                         Sight::Done => meta(t("Ausgeblendet", "Hidden")).into_any_element(),
@@ -2396,20 +2768,25 @@ impl IssueView {
                     .into_any_element()
             }
             Some(&DiffRow::Line(file, hunk, line)) => {
-                let path = &state.files[file].path;
+                let stops = line == 0 || self.cursor == Some(index);
+                let target = line_ref(&state.files[file], hunk, line);
+                let id = spot("line", &state.files[file], format_args!("{} {}", target.new, target.old));
                 let line = &state.files[file].hunks[hunk].lines[line];
-                let target = LineRef {
-                    path: path.clone(),
-                    new: line.new,
-                    old: if line.new == 0 { line.old } else { 0 },
-                };
-                code_line(line)
-                    .id(("line", index))
-                    .cursor_pointer()
+                let button = code_line(id, line)
+                    .tab_stop(stops)
                     .hover(|style| style.bg(c(p().raised)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.write_on_line(Some(target.clone()), window, cx)
+                    }));
+                div()
+                    .w_full()
+                    .on_action(cx.listener(move |this, _: &RowDown, window, cx| {
+                        this.step_line(index, true, window, cx)
                     }))
+                    .on_action(cx.listener(move |this, _: &RowUp, window, cx| {
+                        this.step_line(index, false, window, cx)
+                    }))
+                    .child(button)
                     .into_any_element()
             }
             Some(&DiffRow::Thread(thread)) => div()
@@ -2440,7 +2817,14 @@ impl IssueView {
                                             .when(inline.mention, |this| this.child(mention_mark()))
                                             .when(inline.comment.resolver.is_some(), |this| {
                                                 this.child(meta(t("Erledigt", "Resolved")))
-                                            }),
+                                            })
+                                            .child(div().flex_1())
+                                            .child(self.more_button(
+                                                ("thread-more", inline.comment.id as u64),
+                                                inline.message(),
+                                                Some(&inline.text),
+                                                &inline.comment.body,
+                                            )),
                                     )
                                     .child(markdown(&inline.text)),
                             )
@@ -2448,45 +2832,51 @@ impl IssueView {
                     }),
                 ))
                 .into_any_element(),
-            Some(DiffRow::Compose) => v_flex()
-                .w_full()
-                .px(px(16.))
-                .py(px(8.))
-                .gap(px(8.))
-                .child(self.line_field.clone())
-                .when_some(self.work.error(|what| what == Send::Line), |this, error| {
-                    this.child(error_line(error))
-                })
-                .child(
-                    h_flex()
-                        .justify_end()
+            Some(DiffRow::Compose) => Seen::new(
+                "compose",
+                self.areas.line.wrap(
+                    v_flex()
+                        .relative()
+                        .w_full()
+                        .px(px(16.))
+                        .py(px(8.))
                         .gap(px(8.))
+                        .child(self.line_field.clone())
+                        .when_some(self.work.error(|what| what == Send::Line), |this, error| {
+                            this.child(error_line(error))
+                        })
                         .child(
-                            Button::new("line-cancel")
-                                .ghost()
-                                .h(px(28.))
-                                .px(px(12.))
-                                .label(t("Abbrechen", "Cancel"))
-                                // Cancelling would only hide that it is being sent.
-                                .disabled(self.work.is(|what| what == Send::Line))
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.write_on_line(None, window, cx)),
-                                ),
-                        )
-                        .child(
-                            Button::new("line-send")
-                                .primary()
-                                .h(px(28.))
-                                .px(px(12.))
-                                .label(t("Kommentieren", "Comment"))
-                                .loading(self.work.is(|what| what == Send::Line))
-                                .disabled(self.work.runs())
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.send(Send::Line, window, cx)),
+                            h_flex()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(
+                                    Button::new("line-cancel")
+                                        .ghost()
+                                        .h(px(28.))
+                                        .px(px(12.))
+                                        .label(t("Abbrechen", "Cancel"))
+                                        // Cancelling would only hide that it is being sent.
+                                        .disabled(self.work.is(|what| what == Send::Line))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.write_on_line(None, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("line-send")
+                                        .primary()
+                                        .h(px(28.))
+                                        .px(px(12.))
+                                        .label(t("Kommentieren", "Comment"))
+                                        .loading(self.work.is(|what| what == Send::Line))
+                                        .disabled(self.work.runs())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.send(Send::Line, window, cx)
+                                        })),
                                 ),
                         ),
-                )
-                .into_any_element(),
+                ),
+            )
+            .into_any_element(),
         }
     }
 
@@ -2496,14 +2886,8 @@ impl IssueView {
             Some(Err(error)) => return error_line(error.clone()).px(px(16.)).py(px(20.)).into_any_element(),
             Some(Ok(commits)) => commits,
         };
-        div()
-            .id("commits")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(6.))
-            .py(px(10.))
-            .children(commits.iter().enumerate().map(|(index, commit)| {
+        let rows = Scroller::new("commits").size_full().px(px(6.)).py(px(10.)).children(
+            commits.iter().enumerate().map(|(index, commit)| {
                 let url = format!("{}/{}/commit/{}", self.client.base, self.subject.repo, commit.sha);
                 let title = commit.commit.message.lines().next().unwrap_or_default().to_owned();
                 let author = if commit.author.login.is_empty() {
@@ -2511,7 +2895,7 @@ impl IssueView {
                 } else {
                     &commit.author.login
                 };
-                super::list_row(index, false)
+                super::list_row(index, format!("{title}, {author}"), false)
                     .child(avatar(&commit.author, 20.))
                     .child(div().flex_1().min_w_0().child(title))
                     .child(meta(format!("{author}, {}", ago(commit.commit.author.date))).pt(px(2.)))
@@ -2521,18 +2905,25 @@ impl IssueView {
                             .pt(px(2.)),
                     )
                     .on_click(move |_, _, cx| cx.open_url(&url))
-            }))
-            .into_any_element()
+            }),
+        );
+        self.areas.commits.rows(div().flex_1().min_h_0().w_full().child(rows)).into_any_element()
     }
 }
 
 impl Render for IssueView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let wide = super::ROOM.load(std::sync::atomic::Ordering::Relaxed) > 760;
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let wide = Self::wide();
+        // The page was left or the file folded, maybe with the field scrolled away. Nobody would see
+        // what goes into it.
+        if self.line_composer.focus_handle(cx).is_focused(window) && !self.shows_line_field() {
+            let around = if self.page == Page::Files { &self.diff_walk.area } else { &self.areas.head };
+            around.focus(window, cx);
+        }
+        let head = v_flex().w_full().flex_none().child(self.header(wide, cx)).children(self.merge_bar(cx));
         v_flex()
             .size_full()
-            .child(self.header(wide, cx))
-            .children(self.merge_bar(cx))
+            .child(self.areas.head.wrap(head))
             .when_some(self.error.clone(), |this, error| {
                 this.child(
                     h_flex().px(px(16.)).py(px(20.)).gap(px(16.)).child(error_line(error).flex_1()).child(
@@ -2780,6 +3171,34 @@ fn line_of(files: &[File], comment: &ReviewComment) -> LineRef {
         .map_or_else(|| at(0, 0), |(_, line)| at(line.new, line.old))
 }
 
+fn line_ref(file: &File, hunk: usize, line: usize) -> LineRef {
+    let line = &file.hunks[hunk].lines[line];
+    LineRef { path: file.path.clone(), new: line.new, old: if line.new == 0 { line.old } else { 0 } }
+}
+
+/// The id of something in the diff. It is not the row: a comment that arrives above, or a push that
+/// changes another file, would leave the focus where something else is by then.
+fn spot(what: &str, file: &File, at: impl std::fmt::Display) -> SharedString {
+    format!("{what} {at} {}", file.path).into()
+}
+
+/// What tells the changes of a file apart.
+fn first_line(state: &Files, file: usize, hunk: usize) -> String {
+    let hunk = &state.files[file].hunks[hunk];
+    format!("{} {}", hunk.new_start, hunk.old_start)
+}
+
+/// The row of a line, if it is not hidden.
+fn row_of(state: &Files, target: &LineRef) -> Option<usize> {
+    state.rows.iter().position(|row| match *row {
+        DiffRow::Line(file, hunk, line) => {
+            let file = &state.files[file];
+            file.path == target.path && is_at(target, &file.hunks[hunk].lines[line])
+        }
+        _ => false,
+    })
+}
+
 fn is_at(target: &LineRef, line: &diff::Line) -> bool {
     if target.new > 0 { target.new == line.new } else { line.new == 0 && target.old == line.old }
 }
@@ -2865,10 +3284,6 @@ fn hidden_label(state: &Files, review: Review, file: usize, first: usize, last: 
     format!("{what} in {}, {} {number}", state.files[f].path, t("Zeile", "line"))
 }
 
-fn quiet_link(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
-    meta(label).id(id).flex_none().cursor_pointer().hover(|style| style.text_color(c(p().text)))
-}
-
 fn diff_rows(state: &Files, show_hidden: bool, writing: Option<&LineRef>) -> Vec<DiffRow> {
     let mut rows = Vec::new();
     if state.sights.iter().flatten().any(|sight| sight.hidden()) {
@@ -2919,7 +3334,7 @@ fn diff_rows(state: &Files, show_hidden: bool, writing: Option<&LineRef>) -> Vec
     rows
 }
 
-fn code_line(line: &diff::Line) -> Div {
+fn code_line(id: impl Into<ElementId>, line: &diff::Line) -> Press {
     let (sign, fill) = match line.change {
         Change::Added => ("+", Some(p().added)),
         Change::Removed => ("−", Some(p().removed)),
@@ -2932,7 +3347,7 @@ fn code_line(line: &diff::Line) -> Div {
             value.to_string()
         })
     };
-    h_flex()
+    Press::new(id, format!("{} {} {}", line.new.max(line.old), sign, line.text))
         .items_start()
         .w_full()
         .font_family(MONO_FONT)
@@ -2994,8 +3409,9 @@ fn sidebar(details: &Details) -> impl IntoElement + use<> {
             .child(avatar(user, 20.))
             .child(div().flex_1().min_w_0().text_size(px(13.)).truncate().child(user.login.clone()))
     };
-    v_flex()
-        .id("details")
+    Scroller::new("details")
+        .flex()
+        .flex_col()
         .w(px(204.))
         .flex_none()
         .h_full()
@@ -3004,7 +3420,6 @@ fn sidebar(details: &Details) -> impl IntoElement + use<> {
         .gap(px(20.))
         .border_l_1()
         .border_color(c(p().border))
-        .overflow_y_scroll()
         .when(!reviewers.is_empty(), |this| {
             this.child(group("Reviews").children(reviewers.into_iter().enumerate().map(
                 |(index, (user, review))| {
@@ -3012,6 +3427,8 @@ fn sidebar(details: &Details) -> impl IntoElement + use<> {
                     person(&user).child(
                         div()
                             .id(("verdict", index))
+                            .role(Role::Image)
+                            .aria_label(text)
                             .child(icon(name).text_color(c(color)))
                             .tooltip(move |window, cx| Tooltip::new(text).build(window, cx)),
                     )
@@ -3030,11 +3447,20 @@ fn sidebar(details: &Details) -> impl IntoElement + use<> {
                 let detail =
                     if check.description.is_empty() { text.to_owned() } else { check.description.clone() };
                 let url = check.target_url.clone();
-                fact(name, color, check.context.clone(), detail).id(index).when(!url.is_empty(), |this| {
-                    this.cursor_pointer().on_click(move |_, window, cx| {
+                let label = format!("{}, {text}", check.context);
+                let fact = fact(name, color, check.context.clone(), detail);
+                if url.is_empty() {
+                    return fact.into_any_element();
+                }
+                Press::new(index, label)
+                    .role(Role::Link)
+                    .w_full()
+                    .rounded(px(4.))
+                    .child(fact.w_full())
+                    .on_click(move |_, window, cx| {
                         window.dispatch_action(Box::new(super::OpenLink(url.clone().into())), cx);
                     })
-                })
+                    .into_any_element()
             })))
         })
         .when(!details.issue.labels.is_empty(), |this| {
@@ -3616,6 +4042,222 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_line_gets_a_comment_without_the_mouse(cx: &mut gpui_kit::TestAppContext) {
+        use super::{DiffRow, Files, IssueView, Jump, Page, is_bulky};
+        use crate::api::{Client, Kind, Subject, Tokens};
+        use crate::ui::press::tests::press;
+        use gpui_kit::*;
+
+        cx.executor().allow_parking();
+        let base = server(Arc::new(Mutex::new(Some(vec![1]))));
+        let tokens = Tokens { access: "x".into(), refresh: String::new(), expires: None };
+        let client = Arc::new(Client::new(base.clone(), base, tokens));
+        let subject = Subject { repo: "o/lines".into(), number: 7, kind: Kind::Issue, ..Default::default() };
+        let (view, window) = crate::ui::press::tests::open(cx, move |window, cx| {
+            IssueView::new(client, subject, "me".into(), Jump::Default, window, cx)
+        });
+        window.run_until_parked();
+        let long: String = (1..=100).map(|line| format!("+line {line}\n")).collect();
+        let text = format!(
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -0,0 +1,100 @@\n{long}@@ -200 +300 @@\n-old\n+new\n"
+        );
+        view.update(window, |view, cx| {
+            let files = crate::diff::parse(&text);
+            view.page = Page::Files;
+            view.files = Some(Ok(Files {
+                head: String::new(),
+                similar: crate::similar::find(&files, is_bulky),
+                files,
+                collapsed: Default::default(),
+                threads: Vec::new(),
+                rows: Vec::new(),
+                sights: Vec::new(),
+            }));
+            view.rebuild_diff(cx);
+            cx.notify();
+        });
+        window.run_until_parked();
+        assert!(view.read_with(window, |view, _| view.details.is_some()));
+        window.update(|window, cx| {
+            let area = view.read(cx).diff_walk.area.clone();
+            area.enter(window, cx);
+        });
+        window.run_until_parked();
+
+        // The file, the button that hides it, the one of the change, and the first line. From there
+        // the arrow keys go on.
+        press(window, "tab tab tab");
+        press(window, &["down"; 60].join(" "));
+        let row =
+            |view: &IssueView, index: usize| view.files.as_ref().unwrap().as_ref().ok().unwrap().rows[index];
+        view.read_with(window, |view, _| {
+            assert_eq!(row(view, view.cursor.unwrap()), DiffRow::Line(0, 0, 60));
+        });
+        press(window, "enter");
+        view.read_with(window, |view, _| assert_eq!(view.line.as_ref().map(|line| line.new), Some(61)));
+        window.update(|window, cx| {
+            assert!(view.read(cx).line_composer.focus_handle(cx).is_focused(window));
+        });
+        // Back on the line after giving up, and from there on to the next change.
+        window.update(|window, cx| view.update(cx, |view, cx| view.write_on_line(None, window, cx)));
+        window.run_until_parked();
+        // A comment arrives above it meanwhile. There is room for it below.
+        press(window, &["down"; 9].join(" "));
+        press(window, &["up"; 9].join(" "));
+        view.update(window, |view, cx| {
+            let comment = serde_json::json!({
+                "id": 9, "path": "a", "position": 55, "body": "B", "user": { "login": "ada" },
+                "created_at": "2026-12-28T00:00:00Z", "updated_at": "2026-12-28T00:00:00Z",
+            });
+            let details = view.details.as_mut().unwrap();
+            details.review_comments.push(serde_json::from_value(comment).unwrap());
+            let before = view.cursor.unwrap();
+            view.rebuild_diff(cx);
+            assert_eq!(view.cursor, Some(before + 1));
+            cx.notify();
+        });
+        window.run_until_parked();
+        press(window, "up enter");
+        view.read_with(window, |view, _| assert_eq!(view.line.as_ref().map(|line| line.new), Some(60)));
+        window.update(|window, cx| view.update(cx, |view, cx| view.write_on_line(None, window, cx)));
+        window.run_until_parked();
+        window.update(|window, cx| {
+            let area = &view.read(cx).diff_walk.area;
+            assert!(area.has_focus(window, cx) && !area.is_focused(window), "on the line, not around all");
+        });
+        // A push adds a file in front. The focus and the line that Enter writes on stay the same.
+        let place = view.read_with(window, |view, _| view.cursor_line.clone());
+        view.update(window, |view, cx| {
+            let Some(Ok(state)) = &mut view.files else { panic!() };
+            let first = "diff --git a/0 b/0\n--- a/0\n+++ b/0\n@@ -1 +1,2 @@\n-x\n+y\n+z\n";
+            state.files = crate::diff::parse(&format!("{first}{text}"));
+            state.similar = crate::similar::find(&state.files, is_bulky);
+            state.rows.clear();
+            view.rebuild_diff(cx);
+            view.diff_list.scroll_to_reveal_item(view.cursor.unwrap());
+            cx.notify();
+        });
+        window.run_until_parked();
+        press(window, "enter");
+        view.read_with(window, |view, _| assert_eq!(view.line, place));
+        // Whoever has gone on while it was sent stays there.
+        window.run_until_parked();
+        let on_field = |view: &Entity<IssueView>, window: &mut VisualTestContext| {
+            window.update(|window, cx| view.read(cx).line_composer.focus_handle(cx).is_focused(window))
+        };
+        assert!(on_field(&view, window));
+        press(window, "shift-tab shift-tab");
+        let gone_on = window.update(|window, cx| window.focused(cx));
+        window.update(|window, cx| view.update(cx, |view, cx| view.write_on_line(None, window, cx)));
+        window.run_until_parked();
+        assert!(window.update(|window, cx| window.focused(cx)) == gone_on);
+        press(window, "tab tab tab enter");
+        view.read_with(window, |view, _| {
+            assert_eq!(view.line.as_ref().map(|line| (line.new, line.old)), Some((0, 200)));
+        });
+        // The mouse turns to another page. Nothing may be typed into what is not there.
+        assert!(on_field(&view, window));
+        view.update(window, |view, cx| view.turn_to(Page::Conversation, cx));
+        window.run_until_parked();
+        assert!(!on_field(&view, window));
+        assert!(window.update(|window, cx| view.read(cx).areas.head.has_focus(window, cx)));
+    }
+
+    #[gpui_kit::test]
+    fn a_title_is_changed_without_the_mouse(cx: &mut gpui_kit::TestAppContext) {
+        use super::{IssueView, Jump};
+        use crate::api::{Client, Kind, State, Subject, Tokens};
+        use crate::ui::press::tests::press;
+        use gpui_kit::*;
+
+        cx.executor().allow_parking();
+        cx.update(super::bind_keys);
+        let title = Arc::new(Mutex::new("WIP: Old".to_owned()));
+        let down = Arc::new(Mutex::new(true));
+        let base = {
+            let (title, down) = (title.clone(), down.clone());
+            crate::fake::serve(move |request, sent| {
+                let path = request.split(' ').nth(1).unwrap().split('?').next().unwrap();
+                let mut title = title.lock().unwrap();
+                if request.starts_with("PATCH") {
+                    if *down.lock().unwrap() {
+                        return String::new();
+                    }
+                    let sent: serde_json::Value = serde_json::from_slice(sent).unwrap();
+                    *title = sent["title"].as_str().unwrap().to_owned();
+                }
+                let time = "2026-12-28T00:00:00Z";
+                let answer = match path {
+                    _ if path.ends_with("/issues/7") => serde_json::json!({
+                        "number": 7, "title": *title, "body": "B", "user": { "login": "me" }, "state": "open",
+                        "comments": 0, "created_at": time, "updated_at": time,
+                        "pull_request": { "merged": false, "draft": title.starts_with("WIP:") },
+                    }),
+                    _ if path.ends_with("/pulls/7") => serde_json::json!({ "head": {}, "base": {} }),
+                    _ if path.ends_with("/r") => serde_json::json!({ "full_name": "o/r" }),
+                    _ => serde_json::json!([]),
+                };
+                answer.to_string()
+            })
+        };
+        let tokens = Tokens { access: "x".into(), refresh: String::new(), expires: None };
+        let client = Arc::new(Client::new(base.clone(), base, tokens));
+        let subject = Subject { repo: "o/r".into(), number: 7, kind: Kind::Pull, ..Default::default() };
+        let (view, window) = crate::ui::press::tests::open(cx, move |window, cx| {
+            IssueView::new(client, subject, "me".into(), Jump::Default, window, cx)
+        });
+        window.run_until_parked();
+        // In the field, or on the one control that is there without it.
+        let in_field = |window: &mut VisualTestContext| {
+            window.update(|window, cx| {
+                let view = view.read(cx);
+                assert!(view.areas.title.has_focus(window, cx) && !view.areas.title.is_focused(window));
+                let field = view.renaming.as_ref().map(|(input, _)| input.focus_handle(cx));
+                field.is_some_and(|field| field.is_focused(window))
+            })
+        };
+
+        window.update(|window, cx| view.read(cx).areas.title.clone().enter(window, cx));
+        window.run_until_parked();
+        for give_up in ["escape", "tab escape", "tab tab enter", "enter"] {
+            press(window, "enter");
+            assert!(in_field(window));
+            press(window, give_up);
+            assert!(!in_field(window), "{give_up}");
+            assert!(view.read_with(window, |view, _| view.renaming.is_none()), "{give_up}");
+        }
+
+        press(window, "enter");
+        window.simulate_input(" and new");
+        press(window, "enter");
+        assert!(in_field(window), "the server failed");
+        assert!(
+            view.read_with(window, |view, _| view.work.error(|what| what == super::Send::Title).is_some())
+        );
+        *down.lock().unwrap() = false;
+        press(window, "tab enter");
+        assert!(!in_field(window));
+        assert_eq!(*title.lock().unwrap(), "WIP: Old and new");
+
+        let wip = |window: &mut VisualTestContext| {
+            window.update(|window, cx| view.read(cx).areas.wip.clone().enter(window, cx));
+            window.run_until_parked();
+            press(window, "enter");
+        };
+        *down.lock().unwrap() = true;
+        wip(window);
+        window.update(|window, cx| {
+            let wip = &view.read(cx).areas.wip;
+            assert!(wip.has_focus(window, cx) && !wip.is_focused(window), "the server failed");
+        });
+        *down.lock().unwrap() = false;
+        wip(window);
+        assert!(!in_field(window));
+        assert_eq!(*title.lock().unwrap(), "Old and new");
+        assert_eq!(view.read_with(window, |view, _| view.subject.state), State::Open);
+    }
+
+    #[gpui_kit::test]
     fn click_pending_thumbnail(cx: &mut gpui_kit::TestAppContext) {
         use super::PendingImage;
         use gpui_kit::*;
@@ -3935,7 +4577,7 @@ mod tests {
                 }
                 window.update(|window, cx| {
                     view.update(cx, |view, cx| {
-                        view.ask_to_merge(cx);
+                        view.ask_to_merge(window, cx);
                         assert_eq!(view.may_merge(), looked);
                         view.send(Send::Merge("merge"), window, cx);
                     })
@@ -3958,7 +4600,7 @@ mod tests {
             }
             push(&pr);
             write(&view, Some(20), window);
-            view.update(window, |view, cx| view.ask_to_merge(cx));
+            window.update(|window, cx| view.update(cx, |view, cx| view.ask_to_merge(window, cx)));
             window.run_until_parked();
             assert_eq!(added(&view, window), ["first"]);
             write(&view, None, window);
@@ -4323,17 +4965,17 @@ pub(super) mod states {
                 view.start_rename(window, cx);
                 let (input, _) = view.renaming.as_ref().unwrap();
                 input.update(cx, |input, cx| input.set_value("Better", window, cx));
-                view.rename(cx);
+                view.rename(window, cx);
                 assert!(view.sends(), "the tab must not be thrown away now");
             })
         });
         cx.run_until_parked();
-        view.update(cx, |view, cx| {
+        view.update_in(cx, |view, window, cx| {
             let (input, _) = view.renaming.as_ref().unwrap();
             assert_eq!(input.read(cx).value().to_string(), "Better");
             assert!(view.work.error(|what| what == Send::Title).unwrap().contains("500"));
             assert!(view.work.error(Send::at_field).is_none(), "the comment did not fail");
-            view.stop_rename(cx);
+            view.stop_rename(window, cx);
             assert!(matches!(view.work, Work::Idle));
         });
         assert_eq!(text(&view, cx), "a comment");

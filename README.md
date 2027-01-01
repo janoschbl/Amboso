@@ -186,6 +186,9 @@ the right click and share menus. T3 Code has to run on the same machine.
 | Ctrl W, Ctrl Shift T | Close a tab, bring it back |
 | Ctrl R | Refresh |
 | Alt 1 to 4 | Inbox, pulls, issues, repositories |
+| F6, Shift F6 | Next or previous part of the window |
+| Tab, arrow keys | Next control, next row or line of code |
+| Shift F10 | Menu of the right mouse button |
 | Ctrl Enter | Send a comment |
 | Ctrl , | Settings |
 
