@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
@@ -69,6 +70,8 @@ pub enum IssueEvent {
     SignedOut,
     /// Something changed on the server that lists and notifications show.
     Changed,
+    /// Nothing is on its way any more. What did not get there is in the fields again.
+    Answered,
 }
 
 impl EventEmitter<IssueEvent> for IssueView {}
@@ -273,6 +276,8 @@ pub struct IssueView {
     seen: String,
     /// The newest head, and how often a diff that is older than it was read again.
     tries: (String, u32),
+    /// Why the files on screen could not be read again.
+    files_error: Option<SharedString>,
     diff_list: ListState,
     /// Changes hidden (or brought back, if false) by hand, by their key.
     hidden: HashMap<String, bool>,
@@ -292,14 +297,11 @@ pub struct IssueView {
     confirm_delete: Option<i64>,
     images: Vec<PendingImage>,
     draft: Option<(String, Vec<PendingImage>)>,
-    sending: bool,
-    send_error: Option<SharedString>,
+    work: Work,
     /// The new title while it is being written, and what listens to the Enter key in it.
     renaming: Option<(Entity<InputState>, Subscription)>,
-    title_error: Option<SharedString>,
-    merging: bool,
-    /// The commit that was newest when the merge was asked for.
-    merge_head: String,
+    /// The commit that was newest when the merge was asked for. Set while that question is open.
+    merging: Option<String>,
     merge_style: Option<&'static str>,
     _subscriptions: Vec<Subscription>,
 }
@@ -408,13 +410,13 @@ impl IssueView {
         };
         let (field, line_field) = (field(&composer, true), field(&line_composer, false));
         _subscriptions.push(cx.subscribe(&field, |this, _, event: &AttachmentEvent, cx| {
-            if this.sending {
+            if this.work.runs() {
                 return;
             }
             match event {
                 AttachmentEvent::Pick => this.pick_images(cx),
                 AttachmentEvent::Paste(images) => {
-                    this.send_error = None;
+                    this.work.forget(Send::at_field);
                     for image in images {
                         if !this.images.contains(image) {
                             this.images.push(image.clone());
@@ -451,6 +453,7 @@ impl IssueView {
             files_stale: false,
             seen: String::new(),
             tries: (String::new(), 0),
+            files_error: None,
             diff_list: ListState::new(0, ListAlignment::Top, px(600.)),
             hidden: place.load_hidden(),
             show_hidden: false,
@@ -466,12 +469,9 @@ impl IssueView {
             confirm_delete: None,
             images: Vec::new(),
             draft: None,
-            sending: false,
-            send_error: None,
+            work: Work::Idle,
             renaming: None,
-            title_error: None,
-            merging: false,
-            merge_head: String::new(),
+            merging: None,
             merge_style: None,
             place,
             _subscriptions,
@@ -525,6 +525,18 @@ impl IssueView {
                             cx.emit(IssueEvent::SignedOut);
                         }
                         this.error = Some(format!("{error:#}").into());
+                        // With something to read, people read on. Going there later would take them
+                        // away from it.
+                        if let (Some(Jump::Comment(id)), true) = (this.jump, this.details.is_some()) {
+                            let row = this.row_of(id);
+                            if let Some(index) = row {
+                                this.go_to_row(index);
+                            }
+                            // What is kept on disk may just not have the comment yet.
+                            if row.is_some() || !this.from_disk {
+                                this.jump = None;
+                            }
+                        }
                     }
                 }
                 cx.notify();
@@ -551,9 +563,21 @@ impl IssueView {
     /// Take over what happened on the server without being asked. `full` reads everything even if
     /// the cheap look would see no difference, because an edited comment does not show there.
     pub fn watch(&mut self, full: bool, cx: &mut Context<Self>) {
-        let Some(seen) = self.details.clone().filter(|_| self.load.is_none() && !self.sending) else {
+        if self.load.is_some() || self.work.runs() {
+            return;
+        }
+        // The first read went wrong, so there is nothing yet to compare with.
+        let Some(seen) = self.details.clone() else {
+            if full {
+                self.refresh(cx);
+            }
             return;
         };
+        let unread = matches!(self.files, Some(Err(_))) || self.files_error.is_some();
+        if full && unread && self.page == Page::Files && !self.files_coming {
+            self.files_stale = true;
+            self.reload_stale_files(cx);
+        }
         // After a failed read the cheap look is not enough to say that all is well again.
         let full = full || self.error.is_some();
         let (client, repo) = (self.client.clone(), self.subject.repo.clone());
@@ -610,6 +634,9 @@ impl IssueView {
         let subject = details.issue.subject(&self.subject.repo);
         if subject != self.subject {
             self.subject = subject.clone();
+        }
+        if subject.state != State::Open {
+            self.merging = None;
         }
         cx.emit(IssueEvent::Subject(subject));
 
@@ -686,12 +713,12 @@ impl IssueView {
         if self.files.as_ref().is_some_and(Result::is_err) {
             self.files = None;
         }
+        self.reload_stale_files(cx);
         match self.page {
             Page::Files if self.files.is_none() && !self.files_coming => self.load_files(cx),
             Page::Commits if pushed || self.commits.is_none() => self.load_commits(cx),
             _ => self.rebuild_diff(cx),
         }
-        self.reload_stale_files(cx);
     }
 
     /// The old diff stays on screen until the new one is there. It does not change under a comment
@@ -710,6 +737,7 @@ impl IssueView {
 
     fn drop_files(&mut self) {
         (self.files, self.files_load, self.colours, self.files_coming) = (None, None, None, false);
+        self.files_error = None;
     }
 
     /// Whether the newest entry is on screen.
@@ -746,8 +774,21 @@ impl IssueView {
     fn turn_to(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
         self.look();
+        if page == Page::Files {
+            self.catch_up(cx);
+        }
         self.fetch(page, cx);
         cx.notify();
+    }
+
+    /// Reads the changes again if they are old and nobody does it already, because `wait_for_newer` has
+    /// given up. Only for a click, as a closed pull request may be behind for good.
+    fn catch_up(&mut self, cx: &mut Context<Self>) {
+        if self.is_behind() && !self.files_coming {
+            self.tries = Default::default();
+            self.files_stale = true;
+            self.reload_stale_files(cx);
+        }
     }
 
     /// What a page needs, unless it is there or on its way.
@@ -756,6 +797,10 @@ impl IssueView {
             Page::Files if !matches!(self.files, Some(Ok(_))) && !self.files_coming => {
                 self.files = None;
                 self.load_files(cx);
+            }
+            Page::Files if self.files_error.is_some() && !self.files_coming => {
+                self.files_stale = true;
+                self.reload_stale_files(cx);
             }
             Page::Commits if !matches!(self.commits, Some(Ok(_))) && self.commits_load.is_none() => {
                 self.commits = None;
@@ -783,6 +828,12 @@ impl IssueView {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.files_coming = false;
+                this.files_error = None;
+                if let (Err(error), Some(Ok(_))) = (&result, &this.files) {
+                    this.files_error = Some(format!("{error:#}").into());
+                    cx.notify();
+                    return;
+                }
                 // A comment was begun while this was on its way. It is read again after that.
                 if this.line.is_some() && matches!(this.files, Some(Ok(_))) {
                     this.files_stale = true;
@@ -845,13 +896,18 @@ impl IssueView {
         pull.map_or("", |pull| pull.head.sha.as_str())
     }
 
+    /// Whether something was pushed that the diff does not have.
+    fn is_behind(&self) -> bool {
+        let newest = self.newest();
+        matches!(&self.files, Some(Ok(state)) if !newest.is_empty() && state.head != newest)
+    }
+
     /// How long to wait before the diff is read again, if it is older than the newest commit.
     fn wait_for_newer(&mut self) -> Option<std::time::Duration> {
-        let newest = self.newest().to_owned();
-        let Some(Ok(state)) = &self.files else { return None };
-        if newest.is_empty() || state.head == newest {
+        if !self.is_behind() {
             return None;
         }
+        let newest = self.newest().to_owned();
         if self.tries.0 != newest {
             self.tries = (newest, 0);
         }
@@ -966,7 +1022,7 @@ impl IssueView {
 
     fn write_on_line(&mut self, line: Option<LineRef>, window: &mut Window, cx: &mut Context<Self>) {
         self.line = line;
-        self.send_error = None;
+        self.work.forget(|what| what == Send::Line);
         self.rebuild_diff(cx);
         self.reload_stale_files(cx);
         if self.line.is_some() {
@@ -986,12 +1042,12 @@ impl IssueView {
         cx.spawn(async move |this, cx| {
             let result = picked.await;
             let _ = this.update(cx, |this, cx| {
-                if this.sending || this.editing != target {
+                if this.work.runs() || this.editing != target {
                     return;
                 }
                 match result {
                     Ok(Ok(Some(paths))) => {
-                        this.send_error = None;
+                        this.work.forget(Send::at_field);
                         for path in paths {
                             if path
                                 .extension()
@@ -1003,12 +1059,12 @@ impl IssueView {
                                     this.images.push(image)
                                 }
                             } else {
-                                this.send_error =
-                                    Some(t("Bitte nur Bilder auswählen", "Choose image files only").into())
+                                let why = t("Bitte nur Bilder auswählen", "Choose image files only");
+                                this.work = Work::Failed(Send::Comment, why.into());
                             }
                         }
                     }
-                    Ok(Err(e)) => this.send_error = Some(e.to_string().into()),
+                    Ok(Err(e)) => this.work = Work::Failed(Send::Comment, e.to_string().into()),
                     _ => return,
                 }
                 cx.notify();
@@ -1022,7 +1078,7 @@ impl IssueView {
         let (body, images) = self.draft.take().unwrap_or_default();
         self.images = images;
         self.composer.update(cx, |input, cx| input.set_value(body, window, cx));
-        self.send_error = None;
+        self.work.forget(Send::at_field);
         cx.notify();
     }
 
@@ -1031,8 +1087,7 @@ impl IssueView {
         let mut id = self.editing;
         let mut images = self.images.clone();
         let original = self.composer.read(cx).value().to_string();
-        self.sending = true;
-        self.send_error = None;
+        self.work = Work::Running(Send::Comment);
         cx.notify();
         let job = cx.background_executor().spawn(async move {
             let result = (|| -> anyhow::Result<()> {
@@ -1065,7 +1120,7 @@ impl IssueView {
         cx.spawn_in(window, async move |this, cx| {
             let (result, id, body, images) = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.sending = false;
+                this.work = Work::Idle;
                 let current = this.composer.read(cx).value().to_string();
                 if current != original {
                     let added = body.strip_prefix(original.trim()).unwrap_or_default();
@@ -1090,13 +1145,14 @@ impl IssueView {
                         if current == original && body != original.trim() {
                             this.composer.update(cx, |input, cx| input.set_value(body, window, cx));
                         }
-                        this.send_error = Some(format!("{e:#}").into());
+                        this.work = Work::Failed(Send::Comment, format!("{e:#}").into());
                     }
                 }
                 if id.is_some() {
                     this.refresh(cx);
                     cx.emit(IssueEvent::Changed);
                 }
+                cx.emit(IssueEvent::Answered);
                 cx.notify();
             });
         })
@@ -1104,26 +1160,26 @@ impl IssueView {
     }
 
     fn delete_comment(&mut self, id: i64, cx: &mut Context<Self>) {
-        if self.sending {
+        if self.work.runs() {
             return;
         }
         self.confirm_delete = None;
-        self.sending = true;
-        self.send_error = None;
+        self.work = Work::Running(Send::Delete);
         let client = self.client.clone();
         let repo = self.subject.repo.clone();
         let job = cx.background_executor().spawn(async move { client.delete_comment(&repo, id) });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
-                this.sending = false;
+                this.work = Work::Idle;
                 match result {
                     Ok(()) => {
                         this.refresh(cx);
                         cx.emit(IssueEvent::Changed);
                     }
-                    Err(e) => this.send_error = Some(format!("{e:#}").into()),
+                    Err(e) => this.work = Work::Failed(Send::Delete, format!("{e:#}").into()),
                 }
+                cx.emit(IssueEvent::Answered);
                 cx.notify();
             });
         })
@@ -1132,7 +1188,7 @@ impl IssueView {
     }
 
     fn send(&mut self, what: Send, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sending {
+        if self.work.runs() {
             return;
         }
         let input = if matches!(what, Send::Line) { &self.line_composer } else { &self.composer };
@@ -1155,34 +1211,40 @@ impl IssueView {
         let about = line.clone();
         let seen = self.seen();
         // Not the newest one: the server has to refuse what nobody has looked at.
-        let head = self.merge_head.clone();
-        self.sending = true;
-        self.send_error = None;
+        let head = self.merging.clone();
+        self.work = Work::Running(what);
         cx.notify();
         let job = cx.background_executor().spawn(async move {
             match what {
-                Send::Comment => return client.comment(&repo, number, &body).map(Some),
+                Send::Comment => return Ok((Some(client.comment(&repo, number, &body)?), None)),
                 Send::Line => client.review(&repo, number, "COMMENT", &body, &seen, line.as_ref())?,
                 Send::Approve => client.review(&repo, number, "APPROVED", &body, &seen, None)?,
                 Send::Reject => client.review(&repo, number, "REQUEST_CHANGES", &body, &seen, None)?,
-                Send::Merge(style) => client.merge(&repo, number, style, &head)?,
+                Send::Merge(style) => {
+                    client.merge(&repo, number, style, &head.context("nobody was asked")?)?
+                }
                 Send::Open(open) => {
                     // "Close with comment": the text goes first, like on the web.
-                    if !body.is_empty() {
-                        client.comment(&repo, number, &body)?;
+                    if body.is_empty() {
+                        client.set_open(&repo, number, open)?;
+                    } else {
+                        let comment = client.comment(&repo, number, &body)?;
+                        return Ok((Some(comment), client.set_open(&repo, number, open).err()));
                     }
-                    client.set_open(&repo, number, open)?;
                 }
+                Send::Delete | Send::React | Send::Title => unreachable!("these have their own functions"),
             }
-            Ok(None)
+            anyhow::Ok((None, None))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.sending = false;
+                this.work = Work::Idle;
                 match result {
-                    Ok(comment) => {
-                        this.merging = false;
+                    Ok((comment, other_half)) => {
+                        if matches!(what, Send::Merge(_)) {
+                            this.merging = None;
+                        }
                         if matches!(what, Send::Line) {
                             let done = take_out(&this.line_composer, &typed, window, cx);
                             // Somebody may be writing about another line by now.
@@ -1191,13 +1253,30 @@ impl IssueView {
                             }
                         } else if !matches!(what, Send::Merge(_)) {
                             take_out(&this.composer, &typed, window, cx);
+                            let comment = comment.filter(|_| what == Send::Comment);
                             this.jump = Some(comment.map_or(Jump::End, Jump::Comment));
+                        }
+                        // The text has arrived and is gone from the field, so that the next try
+                        // does not say it a second time.
+                        if let Some(error) = other_half {
+                            let why = match what {
+                                Send::Open(true) => t(
+                                    "Der Kommentar ist da, aber das Öffnen ging nicht.",
+                                    "The comment was posted, but reopening failed.",
+                                ),
+                                _ => t(
+                                    "Der Kommentar ist da, aber das Schließen ging nicht.",
+                                    "The comment was posted, but closing failed.",
+                                ),
+                            };
+                            this.work = Work::Failed(what, format!("{why} {error:#}").into());
                         }
                         this.refresh(cx);
                         cx.emit(IssueEvent::Changed);
                     }
-                    Err(error) => this.send_error = Some(format!("{error:#}").into()),
+                    Err(error) => this.work = Work::Failed(what, format!("{error:#}").into()),
                 }
+                cx.emit(IssueEvent::Answered);
                 cx.notify();
             });
         })
@@ -1217,13 +1296,13 @@ impl IssueView {
             }
         });
         self.renaming = Some((input, enter));
-        self.title_error = None;
+        self.work.forget(|what| what == Send::Title);
         cx.notify();
     }
 
     fn stop_rename(&mut self, cx: &mut Context<Self>) {
         self.renaming = None;
-        self.title_error = None;
+        self.work.forget(|what| what == Send::Title);
         cx.notify();
     }
 
@@ -1241,18 +1320,17 @@ impl IssueView {
         work: impl FnOnce(&Client, &str, u64) -> anyhow::Result<Issue> + std::marker::Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        if self.sending {
+        if self.work.runs() {
             return;
         }
-        self.sending = true;
-        self.title_error = None;
+        self.work = Work::Running(Send::Title);
         cx.notify();
         let (client, repo, number) = (self.client.clone(), self.subject.repo.clone(), self.subject.number);
         let job = cx.background_executor().spawn(async move { work(&client, &repo, number) });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
-                this.sending = false;
+                this.work = Work::Idle;
                 match result {
                     Ok(issue) => {
                         this.renaming = None;
@@ -1265,9 +1343,10 @@ impl IssueView {
                         if error.is::<SignedOut>() {
                             cx.emit(IssueEvent::SignedOut);
                         }
-                        this.title_error = Some(format!("{error:#}").into());
+                        this.work = Work::Failed(Send::Title, format!("{error:#}").into());
                     }
                 }
+                cx.emit(IssueEvent::Answered);
                 cx.notify();
             });
         })
@@ -1284,13 +1363,13 @@ impl IssueView {
                 .flex_1()
                 .min_w_0()
                 .gap(px(8.))
-                .child(div().flex_1().min_w_0().child(Input::new(input).disabled(self.sending)))
+                .child(div().flex_1().min_w_0().child(Input::new(input).disabled(self.work.runs())))
                 .child(
                     button("rename-save")
                         .primary()
                         .label(t("Speichern", "Save"))
-                        .loading(self.sending)
-                        .disabled(self.sending)
+                        .loading(self.work.is(|what| what == Send::Title))
+                        .disabled(self.work.runs())
                         .on_click(cx.listener(|this, _, _, cx| this.rename(cx))),
                 )
                 .child(
@@ -1393,23 +1472,20 @@ impl IssueView {
                                     "Kein Entwurf mehr: nimmt „WIP:“ aus dem Titel",
                                     "No longer a draft: takes “WIP:” out of the title",
                                 ))
-                                .loading(self.sending && !renaming)
-                                .disabled(self.sending || renaming)
+                                .loading(self.work.is(|what| what == Send::Title) && !renaming)
+                                .disabled(self.work.runs() || renaming)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.change_title(Client::remove_wip, cx);
                                 })),
                         )
                     })
                     .when(mergeable, |this| {
-                        this.child(button("merge").primary().label(t("Mergen", "Merge")).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.merging = !this.merging;
-                                let pull = this.details.as_ref().and_then(|details| details.pull.as_ref());
-                                this.merge_head = pull.map(|pull| pull.head.sha.clone()).unwrap_or_default();
-                                this.send_error = None;
-                                cx.notify();
-                            }),
-                        ))
+                        this.child(
+                            button("merge")
+                                .primary()
+                                .label(t("Mergen", "Merge"))
+                                .on_click(cx.listener(|this, _, _, cx| this.ask_to_merge(cx))),
+                        )
                     })
                     .child(
                         Button::new("share")
@@ -1422,7 +1498,9 @@ impl IssueView {
                             }),
                     ),
             )
-            .when_some(self.title_error.clone(), |this, error| this.child(error_line(error).pt(px(6.))))
+            .when_some(self.work.error(|what| what == Send::Title), |this, error| {
+                this.child(error_line(error).pt(px(6.)))
+            })
             .child(
                 h_flex()
                     .min_h(px(34.))
@@ -1468,9 +1546,25 @@ impl IssueView {
             )
     }
 
+    /// Not while something was pushed that nobody has looked at here.
+    fn may_merge(&self) -> bool {
+        let pull = self.details.as_ref().and_then(|details| details.pull.as_ref());
+        !self.work.runs()
+            && pull.is_some_and(|pull| pull.mergeable && self.merging.as_ref() == Some(&pull.head.sha))
+    }
+
+    /// Opens the question, or closes it again.
+    fn ask_to_merge(&mut self, cx: &mut Context<Self>) {
+        // Not simply the newest commit: more may have been pushed since somebody looked.
+        self.merging = if self.merging.is_some() { None } else { Some(self.seen()) };
+        self.work.forget(|what| matches!(what, Send::Merge(_)));
+        self.catch_up(cx);
+        cx.notify();
+    }
+
     /// Asks once more before merging, right under the button that opened it.
     fn merge_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let details = self.details.as_ref().filter(|_| self.merging)?;
+        let (details, head) = (self.details.as_ref()?, self.merging.as_ref()?);
         let pull = details.pull.as_ref()?;
         let styles = merge_styles(&details.repo);
         let chosen = self
@@ -1498,11 +1592,17 @@ impl IssueView {
                         "There are conflicts, or the server is still checking. This cannot be merged yet.",
                     )))
                 })
-                .when(pull.head.sha != self.merge_head, |this| {
-                    this.child(error_line(t(
+                .when(pull.head.sha != *head, |this| {
+                    this.child(error_line(if self.line.is_some() {
+                        // The diff does not change under that comment.
+                        t(
+                            "Inzwischen wurde gepusht. Schließ erst den Kommentar an der Zeile, dann kommen die neuen Änderungen.",
+                            "Something was pushed meanwhile. Close the comment on the line first, then the new changes appear.",
+                        )
+                    } else { t(
                         "Inzwischen wurde gepusht. Schau dir die Änderungen an und öffne das Mergen neu.",
                         "Something was pushed meanwhile. Look at the changes and open the merge again.",
-                    )))
+                    ) }))
                 })
                 .when(failing > 0, |this| {
                     this.child(error_line(match failing {
@@ -1541,8 +1641,8 @@ impl IssueView {
                                     .h(px(28.))
                                     .px(px(12.))
                                     .label(t("Jetzt mergen", "Merge now"))
-                                    .loading(self.sending)
-                                    .disabled(self.sending || !pull.mergeable)
+                                    .loading(self.work.is(|what| matches!(what, Send::Merge(_))))
+                                    .disabled(!self.may_merge())
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.send(Send::Merge(style), window, cx);
                                     })),
@@ -1555,12 +1655,14 @@ impl IssueView {
                                 .px(px(12.))
                                 .label(t("Abbrechen", "Cancel"))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.merging = false;
+                                    this.merging = None;
                                     cx.notify();
                                 })),
                         ),
                 )
-                .when_some(self.send_error.clone(), |this, error| this.child(error_line(error))),
+                .when_some(self.work.error(|what| matches!(what, Send::Merge(_))), |this, error| {
+                    this.child(error_line(error))
+                }),
         )
     }
 
@@ -1632,7 +1734,11 @@ impl IssueView {
                     Err(error) => {
                         this.reactions.entry(id).or_default();
                         if change.is_some() {
-                            this.send_error = Some(format!("{error:#}").into());
+                            // Everything else that is being sent or went wrong matters more.
+                            this.work.forget(|what| what == Send::React);
+                            if matches!(this.work, Work::Idle) {
+                                this.work = Work::Failed(Send::React, format!("{error:#}").into());
+                            }
                         }
                         if error.is::<SignedOut>() {
                             cx.emit(IssueEvent::SignedOut);
@@ -1765,7 +1871,7 @@ impl IssueView {
                 && matches!(row.kind, RowKind::Speech)
                 && row.action.is_empty()
                 && self.editing.is_none()
-                && !self.sending,
+                && !self.work.runs(),
             |line| {
                 let button = |key: &'static str| Button::new((key, id as u64)).ghost().h(px(22.)).px(px(6.));
                 if self.confirm_delete == Some(id) {
@@ -1790,7 +1896,7 @@ impl IssueView {
                             ));
                             this.editing = Some(id);
                             this.confirm_delete = None;
-                            this.send_error = None;
+                            this.work.forget(Send::at_field);
                             this.composer.update(cx, |input, cx| {
                                 input.set_value(source.clone(), window, cx);
                                 input.focus(window, cx)
@@ -1912,7 +2018,10 @@ impl IssueView {
             && self.subject.kind == Kind::Pull
             && self.details.as_ref().is_some_and(|details| details.issue.user.login != self.me);
         let view = cx.entity();
-        let sending = self.sending;
+        let sending = self.work.runs();
+        // The line and the merge have their own place for this, as long as they are open.
+        let merging = self.merging.is_some();
+        let error = self.work.error(|what| what.at_field() || matches!(what, Send::Merge(_)) && !merging);
         let editing = self.editing.is_some();
         let simple = !editing && self.images.is_empty();
         let merged = self.subject.state == State::Merged;
@@ -1979,9 +2088,7 @@ impl IssueView {
                     }),
                 ))
             })
-            .when_some(self.send_error.clone().filter(|_| !self.merging), |this, error| {
-                this.child(error_line(error))
-            })
+            .when_some(error, |this, error| this.child(error_line(error)))
             .child(
                 h_flex()
                     .items_end()
@@ -2117,13 +2224,26 @@ impl IssueView {
                 )
             })
             .child(
-                div()
-                    .relative()
+                v_flex()
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .child(list(self.diff_list.clone(), cx.processor(Self::diff_row)).size_full())
-                    .vertical_scrollbar(&self.diff_list),
+                    .when_some(self.files_error.clone(), |this, error| {
+                        let why = t(
+                            "Diese Änderungen sind vielleicht veraltet. Das Laden der neuen ging nicht:",
+                            "These changes may be out of date. Loading the new ones failed:",
+                        );
+                        this.child(error_line(format!("{why} {error}")).px(px(16.)).py(px(9.)))
+                    })
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(list(self.diff_list.clone(), cx.processor(Self::diff_row)).size_full())
+                            .vertical_scrollbar(&self.diff_list),
+                    ),
             )
             .into_any_element()
     }
@@ -2334,7 +2454,9 @@ impl IssueView {
                 .py(px(8.))
                 .gap(px(8.))
                 .child(self.line_field.clone())
-                .when_some(self.send_error.clone(), |this, error| this.child(error_line(error)))
+                .when_some(self.work.error(|what| what == Send::Line), |this, error| {
+                    this.child(error_line(error))
+                })
                 .child(
                     h_flex()
                         .justify_end()
@@ -2345,6 +2467,8 @@ impl IssueView {
                                 .h(px(28.))
                                 .px(px(12.))
                                 .label(t("Abbrechen", "Cancel"))
+                                // Cancelling would only hide that it is being sent.
+                                .disabled(self.work.is(|what| what == Send::Line))
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.write_on_line(None, window, cx)),
                                 ),
@@ -2355,8 +2479,8 @@ impl IssueView {
                                 .h(px(28.))
                                 .px(px(12.))
                                 .label(t("Kommentieren", "Comment"))
-                                .loading(self.sending)
-                                .disabled(self.sending)
+                                .loading(self.work.is(|what| what == Send::Line))
+                                .disabled(self.work.runs())
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.send(Send::Line, window, cx)),
                                 ),
@@ -2434,14 +2558,134 @@ impl Render for IssueView {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Send {
     Comment,
     Line,
+    Delete,
+    React,
+    /// A new title, or only without "WIP:".
+    Title,
     Approve,
     Reject,
     Merge(&'static str),
     Open(bool),
+}
+
+impl Send {
+    /// Its error is shown at the field for comments, and is over when somebody goes on there.
+    fn at_field(self) -> bool {
+        !matches!(self, Self::Line | Self::Merge(_) | Self::Title)
+    }
+}
+
+/// What is on its way to the server, or why the last one did not get there. One at a time, and the
+/// error always knows what it is about.
+#[derive(Debug)]
+enum Work {
+    Idle,
+    Running(Send),
+    Failed(Send, SharedString),
+}
+
+impl Work {
+    fn runs(&self) -> bool {
+        matches!(self, Work::Running(_))
+    }
+
+    fn is(&self, this_one: impl FnOnce(Send) -> bool) -> bool {
+        matches!(self, Work::Running(what) if this_one(*what))
+    }
+
+    fn error(&self, about: impl FnOnce(Send) -> bool) -> Option<SharedString> {
+        match self {
+            Work::Failed(what, error) if about(*what) => Some(error.clone()),
+            _ => None,
+        }
+    }
+
+    /// The error has been seen. What is still running stays.
+    fn forget(&mut self, about: impl FnOnce(Send) -> bool) {
+        if matches!(self, Work::Failed(what, _) if about(*what)) {
+            *self = Work::Idle;
+        }
+    }
+}
+
+/// What was written in a tab that is gone, and not sent. It waits here until the tab is opened
+/// again, and only as long as the app runs.
+#[derive(Default)]
+pub struct Drafts(HashMap<DraftKey, Draft>);
+
+/// Account, repository and number.
+type DraftKey = (String, String, u64);
+
+#[derive(Default)]
+struct Draft {
+    text: String,
+    images: Vec<PendingImage>,
+    /// The comment that `text` belongs to, and what was in the field before it.
+    editing: Option<i64>,
+    before: Option<(String, Vec<PendingImage>)>,
+    line: String,
+}
+
+impl Global for Drafts {}
+
+impl Drafts {
+    /// The account with this key signs out.
+    pub fn forget(account: &str, cx: &mut App) {
+        cx.default_global::<Self>().0.retain(|(key, ..), _| key != account);
+    }
+}
+
+impl IssueView {
+    fn draft_key(&self) -> DraftKey {
+        (self.client.key.clone(), self.subject.repo.to_lowercase(), self.subject.number)
+    }
+
+    /// Whether something is on its way to the server.
+    pub fn sends(&self) -> bool {
+        self.work.runs()
+    }
+
+    pub fn send_error(&self) -> Option<SharedString> {
+        self.work.error(|_| true)
+    }
+
+    pub fn account(&self) -> &str {
+        &self.client.key
+    }
+
+    pub fn is_for(&self, client: &Arc<Client>, subject: &Subject) -> bool {
+        Arc::ptr_eq(&self.client, client) && self.subject.same(subject)
+    }
+
+    /// The tab goes away. What was written in it stays for the next time.
+    pub fn keep_draft(&mut self, cx: &mut Context<Self>) {
+        let draft = Draft {
+            text: self.composer.read(cx).value().to_string(),
+            images: self.images.clone(),
+            editing: self.editing,
+            before: self.draft.clone(),
+            line: self.line_composer.read(cx).value().to_string(),
+        };
+        let key = self.draft_key();
+        let Draft { text, images, editing, line, .. } = &draft;
+        if !text.is_empty() || !images.is_empty() || editing.is_some() || !line.is_empty() {
+            cx.default_global::<Drafts>().0.insert(key, draft);
+        }
+    }
+
+    /// The tab is opened again. A comment on a line is there as soon as a line is clicked.
+    pub fn restore_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.draft_key();
+        let Some(draft) = cx.default_global::<Drafts>().0.remove(&key) else { return };
+        (self.images, self.editing, self.draft) = (draft.images, draft.editing, draft.before);
+        self.composer.update(cx, |input, cx| input.set_value(draft.text, window, cx));
+        self.line_composer.update(cx, |input, cx| input.set_value(draft.line, window, cx));
+        cx.notify();
+    }
 }
 
 /// Lock files and generated code hide what matters.
@@ -2763,15 +3007,8 @@ fn sidebar(details: &Details) -> impl IntoElement + use<> {
         .overflow_y_scroll()
         .when(!reviewers.is_empty(), |this| {
             this.child(group("Reviews").children(reviewers.into_iter().enumerate().map(
-                |(index, (user, state))| {
-                    let (name, color, text) = match state {
-                        Some("APPROVED") => ("check-circle-fill", p().green, t("Freigegeben", "Approved")),
-                        Some("REQUEST_CHANGES") => {
-                            ("x-circle-fill", p().red, t("Will Änderungen", "Requested changes"))
-                        }
-                        Some(_) => ("comment", p().text_muted, t("Hat kommentiert", "Commented")),
-                        None => ("dot-fill", p().amber, t("Angefragt", "Requested")),
-                    };
+                |(index, (user, review))| {
+                    let (name, color, text) = verdict_look(review);
                     person(&user).child(
                         div()
                             .id(("verdict", index))
@@ -2832,6 +3069,29 @@ fn sidebar(details: &Details) -> impl IntoElement + use<> {
                 )),
             ))
         })
+}
+
+fn verdict_look(review: Option<&crate::api::Review>) -> (&'static str, u32, &'static str) {
+    let Some(review) = review else {
+        return ("dot-fill", p().amber, t("Angefragt", "Requested"));
+    };
+    match review.state.as_str() {
+        // Something was pushed since, so the newest changes have no approval.
+        "APPROVED" if review.stale => (
+            "check-circle",
+            p().text_muted,
+            t("Hat einen älteren Stand freigegeben", "Approved an older version"),
+        ),
+        "APPROVED" => ("check-circle-fill", p().green, t("Freigegeben", "Approved")),
+        // Still in the way of a merge, so it stays red.
+        "REQUEST_CHANGES" if review.stale => (
+            "x-circle",
+            p().red,
+            t("Wollte Änderungen an einem älteren Stand", "Requested changes to an older version"),
+        ),
+        "REQUEST_CHANGES" => ("x-circle-fill", p().red, t("Will Änderungen", "Requested changes")),
+        _ => ("comment", p().text_muted, t("Hat kommentiert", "Commented")),
+    }
 }
 
 /// Rendered Markdown in which your own name is marked.
@@ -2966,7 +3226,7 @@ fn describe(event: &Event, details: &Details) -> Option<(RowKind, String)> {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use super::{differing, reviewers};
+    use super::{differing, p, reviewers, verdict_look};
     use crate::api::Details;
 
     /// Answers like a Forgejo with one issue, until it is told to be gone.
@@ -3430,10 +3690,28 @@ mod tests {
             review_comments: Vec::new(),
             checks: Vec::new(),
         };
-        let states: Vec<(String, Option<&str>)> =
-            reviewers(&details).into_iter().map(|(user, state)| (user.login, state)).collect();
+        let states: Vec<(String, Option<&str>)> = reviewers(&details)
+            .into_iter()
+            .map(|(user, review)| (user.login, review.map(|review| review.state.as_str())))
+            .collect();
         let expected = [("ada", None), ("mika", Some("APPROVED")), ("new", None)];
         assert_eq!(states, expected.map(|(login, state)| (login.to_owned(), state)));
+    }
+
+    #[test]
+    fn an_outdated_verdict_does_not_look_like_a_new_one() {
+        for (state, new, old) in [
+            ("APPROVED", ("check-circle-fill", p().green), ("check-circle", p().text_muted)),
+            ("REQUEST_CHANGES", ("x-circle-fill", p().red), ("x-circle", p().red)),
+        ] {
+            let look = |stale: bool| {
+                let review = serde_json::json!({ "id": 1, "state": state, "stale": stale });
+                verdict_look(Some(&serde_json::from_value(review).unwrap()))
+            };
+            assert_eq!((look(false).0, look(false).1), new);
+            assert_eq!((look(true).0, look(true).1), old);
+            assert_ne!(look(false).2, look(true).2);
+        }
     }
 
     #[test]
@@ -3501,7 +3779,9 @@ mod tests {
                     // As when the target branch is gone.
                     Some((_, "pulls/7/commits")) if pr.diff_head.is_empty() => return String::new(),
                     Some((_, "pulls/7/commits")) => serde_json::json!([{ "sha": pr.diff_head }]),
-                    Some((_, "pulls/7")) => serde_json::json!({ "head": { "sha": pr.head }, "base": {} }),
+                    Some((_, "pulls/7")) => {
+                        serde_json::json!({ "head": { "sha": pr.head }, "base": {}, "mergeable": true })
+                    }
                     Some((_, "pulls/7/reviews/1/comments")) => pr.comments.clone(),
                     Some((_, "pulls/7/reviews")) => {
                         serde_json::json!([{ "id": 1, "user": {}, "state": "COMMENT", "comments_count": count }])
@@ -3640,6 +3920,52 @@ mod tests {
             assert_eq!(pr.lock().unwrap().sent.pop().unwrap()["commit_id"], "one");
         }
 
+        /// As above, but the next click is the merge button.
+        #[gpui_kit::test]
+        fn only_changes_that_were_read_are_merged(cx: &mut TestAppContext) {
+            let (pr, view, window) = open("o/merge", cx);
+            view.update(window, |view, cx| view.turn_to(Page::Conversation, cx));
+            push(&pr);
+            view.update(window, |view, cx| view.refresh(cx));
+            window.run_until_parked();
+            for (head, looked) in [("one", false), ("two", true)] {
+                if looked {
+                    view.update(window, |view, cx| view.turn_to(Page::Files, cx));
+                    window.run_until_parked();
+                }
+                window.update(|window, cx| {
+                    view.update(cx, |view, cx| {
+                        view.ask_to_merge(cx);
+                        assert_eq!(view.may_merge(), looked);
+                        view.send(Send::Merge("merge"), window, cx);
+                    })
+                });
+                window.run_until_parked();
+                assert_eq!(pr.lock().unwrap().sent.pop().unwrap()["head_commit_id"], head);
+            }
+        }
+
+        /// Nothing waits for the newer changes any more, and then a comment is begun.
+        #[gpui_kit::test]
+        fn the_new_changes_come_when_the_comment_in_their_way_is_closed(cx: &mut TestAppContext) {
+            let (pr, view, window) = open("o/way", cx);
+            pr.lock().unwrap().head = "two".into();
+            view.update(window, |view, cx| view.refresh(cx));
+            window.run_until_parked();
+            for _ in 0..8 {
+                window.executor().advance_clock(std::time::Duration::from_secs(20));
+                window.run_until_parked();
+            }
+            push(&pr);
+            write(&view, Some(20), window);
+            view.update(window, |view, cx| view.ask_to_merge(cx));
+            window.run_until_parked();
+            assert_eq!(added(&view, window), ["first"]);
+            write(&view, None, window);
+            window.run_until_parked();
+            assert_eq!(added(&view, window), ["second"]);
+        }
+
         /// Somebody went back to the conversation before the newer changes were there.
         #[gpui_kit::test]
         fn changes_that_came_unseen_are_not_approved(cx: &mut TestAppContext) {
@@ -3684,6 +4010,15 @@ mod tests {
             view.update(window, |view, cx| view.refresh(cx));
             (0..4).for_each(|_| wait(window, 20));
             assert_eq!(added(&view, window), ["second"], "read over and over");
+            // But whoever asks for it gets it.
+            pr.lock().unwrap().diff_head = "three".into();
+            view.update(window, |view, cx| view.fetch(Page::Files, cx));
+            window.run_until_parked();
+            assert_eq!(added(&view, window), ["second"], "the mouse is only over the tab");
+            view.update(window, |view, cx| view.turn_to(Page::Files, cx));
+            window.run_until_parked();
+            assert_eq!(added(&view, window), ["third"]);
+            assert_eq!(view.read_with(window, |view, _| view.seen()), "three");
         }
 
         #[gpui_kit::test]
@@ -3808,5 +4143,348 @@ mod tests {
             // Forgejo quotes a moved file as if all of it was new.
             assert_eq!(at(diff, "@@ -0,0 +1,4 @@\n+a\n+b\n+}\n+c"), 4);
         }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod states {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use gpui_kit::{App, AppContext as _, Context, Entity, TestAppContext, VisualTestContext, Window};
+
+    use super::{Drafts, IssueView, Jump, Page, PendingImage, Send, Work};
+    use crate::api::{Client, Kind, Subject, Tokens};
+
+    pub type Log = Arc<Mutex<Vec<(String, String)>>>;
+    pub type Answer = dyn Fn(&str, &str) -> Option<(u16, String)> + std::marker::Send + Sync;
+
+    pub fn server(log: Log, answer: Arc<Answer>) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut stream, log, answer) = (stream.unwrap(), log.clone(), answer.clone());
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut head = String::new();
+                    while !head.ends_with("\r\n\r\n") {
+                        if reader.read_line(&mut head).unwrap_or(0) == 0 {
+                            return;
+                        }
+                    }
+                    let length = head.lines().find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().ok())?
+                    });
+                    let mut body = vec![0; length.unwrap_or(0)];
+                    let _ = reader.read_exact(&mut body);
+                    let line = head.lines().next().unwrap().trim_end_matches(" HTTP/1.1").to_owned();
+                    let body = String::from_utf8_lossy(&body).into_owned();
+                    log.lock().unwrap().push((line.clone(), body.clone()));
+                    let (status, reply) = answer(&line, &body).unwrap_or_else(|| {
+                        let pull = line.contains("/pulls/7 ") || line.ends_with("/pulls/7");
+                        (200, match () {
+                            _ if line.contains("/timeline") || line.contains("/reactions") => "[]".into(),
+                            _ if line.contains("/reviews") || line.contains("/commits?") => "[]".into(),
+                            _ if pull => r#"{"head":{"sha":"aaa"},"base":{},"mergeable":true}"#.into(),
+                            _ if line.starts_with("POST") && line.ends_with("/comments") => r#"{"id":5}"#.into(),
+                            _ if line.contains("/issues/7") => serde_json::json!({
+                                "number": 7, "title": "T", "body": "B", "user": {"login": "ada"}, "state": "open",
+                                "comments": 0, "created_at": "2026-12-28T00:00:00Z", "labels": null,
+                                "updated_at": "2026-12-28T00:00:00Z", "pull_request": {"merged": false},
+                            }).to_string(),
+                            _ => r#"{"full_name":"o/r"}"#.into(),
+                        })
+                    });
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                });
+            }
+        });
+        base
+    }
+
+    fn open<'a>(
+        cx: &'a mut TestAppContext,
+        name: &str,
+        answer: Arc<Answer>,
+    ) -> (Log, Entity<IssueView>, &'a mut VisualTestContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let log: Log = Arc::default();
+        let base = server(log.clone(), answer);
+        let tokens = Tokens { access: "x".into(), refresh: String::new(), expires: None };
+        let client = Arc::new(Client::new(base.clone(), base, tokens));
+        let subject =
+            Subject { repo: format!("o/{name}"), number: 7, kind: Kind::Pull, ..Default::default() };
+        let (view, window) = cx.add_window_view(move |window, cx| {
+            IssueView::new(client, subject, "me".into(), Jump::Default, window, cx)
+        });
+        window.run_until_parked();
+        (log, view, window)
+    }
+
+    /// Starts to send a new comment, or saves the one that is being edited.
+    pub fn comment(view: &mut IssueView, text: &str, window: &mut Window, cx: &mut Context<IssueView>) {
+        view.composer.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+        view.send(Send::Comment, window, cx);
+    }
+
+    /// Opens the comment with number 5 for changes, with this left behind in the field.
+    pub fn edit(view: &mut IssueView, before: &str) {
+        (view.editing, view.draft) = (Some(5), Some((before.into(), Vec::new())));
+    }
+
+    pub fn add_picture(view: &mut IssueView) {
+        let image = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, vec![1]);
+        view.images.push(PendingImage::Clipboard { name: "a.png".into(), image: Arc::new(image) });
+    }
+
+    /// The text in the field, the comment it belongs to, and how many pictures wait.
+    pub fn field(view: &IssueView, cx: &App) -> (String, Option<i64>, usize) {
+        (view.composer.read(cx).value().to_string(), view.editing, view.images.len())
+    }
+
+    pub fn posts(log: &Log, end: &str) -> Vec<String> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|(l, _)| l.starts_with("POST") && l.ends_with(end))
+            .map(|(_, b)| b.clone())
+            .collect()
+    }
+
+    fn write(view: &Entity<IssueView>, text: &str, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.composer.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+            });
+        });
+    }
+
+    fn send(view: &Entity<IssueView>, what: Send, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| view.update(cx, |view, cx| view.send(what, window, cx)));
+        cx.run_until_parked();
+    }
+
+    fn text(view: &Entity<IssueView>, cx: &mut VisualTestContext) -> String {
+        view.read_with(cx, |view, cx| view.composer.read(cx).value().to_string())
+    }
+
+    #[gpui_kit::test]
+    fn a_comment_is_not_posted_again_when_closing_fails(cx: &mut TestAppContext) {
+        for (name, open_it) in [("close", false), ("reopen", true)] {
+            let up = Arc::new(AtomicBool::new(false));
+            let now = up.clone();
+            let (log, view, cx) = open(
+                cx,
+                name,
+                Arc::new(move |line, _| {
+                    (line.starts_with("PATCH") && !now.load(Ordering::SeqCst)).then(|| (500, "{}".into()))
+                }),
+            );
+            write(&view, "bye", cx);
+            send(&view, Send::Open(open_it), cx);
+            assert_eq!(text(&view, cx), "", "it has arrived");
+            view.read_with(cx, |view, _| {
+                assert!(view.work.error(|what| what == Send::Open(open_it)).unwrap().contains("500"));
+            });
+            send(&view, Send::Open(open_it), cx);
+            up.store(true, Ordering::SeqCst);
+            send(&view, Send::Open(open_it), cx);
+            assert_eq!(posts(&log, "/comments").len(), 1);
+            view.read_with(cx, |view, _| assert!(matches!(view.work, Work::Idle)));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_comment_that_fails_stays_in_the_field(cx: &mut TestAppContext) {
+        let (log, view, cx) =
+            open(cx, "fails", Arc::new(|line, _| line.starts_with("POST").then(|| (500, "{}".into()))));
+        write(&view, "bye", cx);
+        send(&view, Send::Open(false), cx);
+        assert_eq!(text(&view, cx), "bye");
+        let patched = log.lock().unwrap().iter().any(|(line, _)| line.starts_with("PATCH"));
+        assert!(!patched, "nothing is closed without its comment");
+    }
+
+    #[gpui_kit::test]
+    fn a_title_that_cannot_be_saved_stays_in_its_field(cx: &mut TestAppContext) {
+        let (_log, view, cx) =
+            open(cx, "title", Arc::new(|line, _| line.starts_with("PATCH").then(|| (500, "{}".into()))));
+        write(&view, "a comment", cx);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.start_rename(window, cx);
+                let (input, _) = view.renaming.as_ref().unwrap();
+                input.update(cx, |input, cx| input.set_value("Better", window, cx));
+                view.rename(cx);
+                assert!(view.sends(), "the tab must not be thrown away now");
+            })
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            let (input, _) = view.renaming.as_ref().unwrap();
+            assert_eq!(input.read(cx).value().to_string(), "Better");
+            assert!(view.work.error(|what| what == Send::Title).unwrap().contains("500"));
+            assert!(view.work.error(Send::at_field).is_none(), "the comment did not fail");
+            view.stop_rename(cx);
+            assert!(matches!(view.work, Work::Idle));
+        });
+        assert_eq!(text(&view, cx), "a comment");
+    }
+
+    #[gpui_kit::test]
+    fn the_merge_question_has_its_own_errors(cx: &mut TestAppContext) {
+        let fail = Arc::new(AtomicBool::new(true));
+        let now = fail.clone();
+        let (_, view, cx) = open(
+            cx,
+            "merge",
+            Arc::new(move |line, _| {
+                (line.starts_with("POST") && now.load(Ordering::SeqCst)).then(|| (500, "{}".into()))
+            }),
+        );
+        view.update(cx, |view, _| view.merging = Some("aaa".into()));
+        let errors = |view: &IssueView| {
+            [Send::Comment, Send::Merge("merge")].map(|what| view.work.error(|other| other == what).is_some())
+        };
+        write(&view, "hm", cx);
+        send(&view, Send::Comment, cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!((view.merging.is_some(), errors(view)), (true, [true, false]))
+        });
+        send(&view, Send::Merge("merge"), cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!((view.merging.is_some(), errors(view)), (true, [false, true]))
+        });
+        fail.store(false, Ordering::SeqCst);
+        send(&view, Send::Comment, cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!((view.merging.is_some(), errors(view)), (true, [false, false]));
+        });
+
+        // Somebody else merges or closes it, and there is nothing left to ask.
+        view.update(cx, |view, cx| {
+            let mut details = view.details.clone().unwrap();
+            details.issue.state = "closed".into();
+            view.show(details, false, cx);
+            assert!(view.merging.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_first_read_that_failed_is_made_up_for(cx: &mut TestAppContext) {
+        let up = Arc::new(AtomicBool::new(false));
+        let now = up.clone();
+        let down = move |_: &str, _: &str| (!now.load(Ordering::SeqCst)).then(|| (502, "{}".to_owned()));
+        let (_, view, cx) = open(cx, "first", Arc::new(down));
+        view.read_with(cx, |view, _| assert!(view.details.is_none() && view.error.is_some()));
+        up.store(true, Ordering::SeqCst);
+        view.update(cx, |view, cx| view.watch(true, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.details.is_some() && view.error.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn a_jump_does_not_wait_for_the_connection(cx: &mut TestAppContext) {
+        let up = Arc::new(AtomicBool::new(true));
+        let now = up.clone();
+        let down = move |_: &str, _: &str| (!now.load(Ordering::SeqCst)).then(|| (502, "{}".to_owned()));
+        let (_, view, cx) = open(cx, "jump", Arc::new(down));
+        up.store(false, Ordering::SeqCst);
+        view.update(cx, |view, cx| view.jump_to(Jump::Comment(99), cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.error.is_some() && view.jump.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_reload_leaves_the_diff(cx: &mut TestAppContext) {
+        let up = Arc::new(AtomicBool::new(true));
+        let now = up.clone();
+        let answer = move |line: &str, _: &str| {
+            line.ends_with(".diff").then(|| match now.load(Ordering::SeqCst) {
+                true => (200, "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n".to_owned()),
+                false => (500, "{}".into()),
+            })
+        };
+        let (log, view, cx) = open(cx, "reload", Arc::new(answer));
+        view.update(cx, |view, cx| view.turn_to(Page::Files, cx));
+        cx.run_until_parked();
+        let look = |view: &Entity<IssueView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| (matches!(view.files, Some(Ok(_))), view.files_error.is_some()))
+        };
+        assert_eq!(look(&view, cx), (true, false));
+        let push = |sha: &str, view: &Entity<IssueView>, cx: &mut VisualTestContext| {
+            let before = log.lock().unwrap().iter().filter(|(line, _)| line.ends_with(".diff")).count();
+            view.update(cx, |view, cx| {
+                let mut details = view.details.clone().unwrap();
+                details.pull.as_mut().unwrap().head.sha = sha.into();
+                view.show(details, false, cx);
+            });
+            cx.run_until_parked();
+            log.lock().unwrap().iter().filter(|(line, _)| line.ends_with(".diff")).count() - before
+        };
+        up.store(false, Ordering::SeqCst);
+        push("bbb", &view, cx);
+        assert_eq!(look(&view, cx), (true, true));
+        // The next full look reads it again.
+        up.store(true, Ordering::SeqCst);
+        view.update(cx, |view, cx| view.watch(true, cx));
+        cx.run_until_parked();
+        assert_eq!(look(&view, cx), (true, false));
+        // Without a diff on screen a push still loads it once, not twice.
+        view.update(cx, |view, _| view.drop_files());
+        assert_eq!(push("ccc", &view, cx), 1);
+    }
+
+    #[gpui_kit::test]
+    fn what_was_written_outlives_its_tab(cx: &mut TestAppContext) {
+        let (_, view, cx) = open(cx, "draft", Arc::new(|_, _| None));
+        write(&view, "half a thought", cx);
+        let again = |view: &Entity<IssueView>, cx: &mut VisualTestContext| {
+            view.update(cx, |view, cx| view.keep_draft(cx));
+            let (client, subject) = view.read_with(cx, |view, _| (view.client.clone(), view.subject.clone()));
+            let view = cx.update(|window, cx| {
+                cx.new(|cx| {
+                    let mut view = IssueView::new(client, subject, "me".into(), Jump::Default, window, cx);
+                    view.restore_draft(window, cx);
+                    view
+                })
+            });
+            cx.run_until_parked();
+            view
+        };
+        let second = again(&view, cx);
+        assert_eq!(text(&second, cx), "half a thought");
+        // Only once: the field is the one place for it now.
+        write(&second, "", cx);
+        let third = again(&second, cx);
+        assert_eq!(text(&third, cx), "");
+
+        // An edit goes on as an edit.
+        write(&third, "changed", cx);
+        third.update(cx, |view, _| {
+            (view.editing, view.draft) = (Some(5), Some(("new one".into(), Vec::new())));
+        });
+        let fourth = again(&third, cx);
+        assert_eq!(text(&fourth, cx), "changed");
+        fourth.read_with(cx, |view, _| assert_eq!(view.editing, Some(5)));
+        cx.update(|window, cx| fourth.update(cx, |view, cx| view.finish_edit(window, cx)));
+        assert_eq!(text(&fourth, cx), "new one");
+
+        // Nobody else gets to see it after signing out.
+        write(&fourth, "secret", cx);
+        fourth.update(cx, |view, cx| view.keep_draft(cx));
+        let key = fourth.read_with(cx, |view, _| view.account().to_owned());
+        cx.update(|_, cx| Drafts::forget(&key, cx));
+        write(&fourth, "", cx);
+        let last = again(&fourth, cx);
+        assert_eq!(text(&last, cx), "");
     }
 }

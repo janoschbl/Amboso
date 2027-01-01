@@ -1,6 +1,6 @@
 //! What the history of a pull request or issue says, in words both apps use.
 
-use crate::api::{Details, Event, Repo, User};
+use crate::api::{Details, Event, Repo, Review, User};
 use crate::i18n::t;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -71,14 +71,14 @@ pub fn participants(details: &Details) -> Vec<User> {
 }
 
 /// The newest verdict of everybody, then who was asked and has not answered yet.
-pub fn reviewers(details: &Details) -> Vec<(User, Option<&str>)> {
-    let mut people: Vec<(User, Option<&str>)> = Vec::new();
+pub fn reviewers(details: &Details) -> Vec<(User, Option<&Review>)> {
+    let mut people: Vec<(User, Option<&Review>)> = Vec::new();
     let author = &details.issue.user.login;
     for review in details.reviews.iter().filter(|review| !review.dismissed && review.user.login != *author) {
         let state = review.state.as_str();
         // Somebody who was asked, or asked again, has not answered yet.
         let verdict = match state {
-            "APPROVED" | "REQUEST_CHANGES" | "COMMENT" => Some(state),
+            "APPROVED" | "REQUEST_CHANGES" | "COMMENT" => Some(review),
             "REQUEST_REVIEW" => None,
             _ => continue,
         };

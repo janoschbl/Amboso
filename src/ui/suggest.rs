@@ -192,8 +192,7 @@ impl Composer {
                     // Without an answer the next letter tries again.
                     if let Ok((people, issues)) = result {
                         this.loaded = true;
-                        this.learn(people, issues);
-                        cx.notify();
+                        this.learned(people, issues, cx);
                     }
                 });
             }));
@@ -221,10 +220,20 @@ impl Composer {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.learn(people, issues);
-                cx.notify();
+                this.learned(people, issues, cx);
             });
         }));
+    }
+
+    /// The one that was chosen with the arrow keys stays chosen when others come in above it.
+    fn learned(&mut self, people: Vec<User>, issues: Vec<Issue>, cx: &mut Context<Self>) {
+        let chosen = self.items(cx).1.get(self.selected).filter(|_| self.selected > 0).map(Item::text);
+        self.learn(people, issues);
+        if let Some(chosen) = chosen {
+            let now = self.items(cx).1.iter().position(|item| item.text() == chosen);
+            self.selected = now.unwrap_or_default();
+        }
+        cx.notify();
     }
 
     fn learn(&mut self, people: Vec<User>, issues: Vec<Issue>) {

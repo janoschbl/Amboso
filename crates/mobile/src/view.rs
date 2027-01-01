@@ -314,7 +314,10 @@ pub fn conversation(details: &Details, base: &str, repo: &str, me: &str) -> Conv
         entries,
         verdicts: story::reviewers(details)
             .into_iter()
-            .map(|(user, state)| Verdict { person: (&user).into(), state: state.unwrap_or_default().into() })
+            .map(|(user, review)| Verdict {
+                person: (&user).into(),
+                state: review.map(|review| review.state.clone()).unwrap_or_default(),
+            })
             .collect(),
         checks: details
             .checks
