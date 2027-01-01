@@ -5,11 +5,14 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::api::{Subject, Tokens, User};
+use crate::i18n::t;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -257,47 +260,98 @@ fn token_file() -> PathBuf {
     config_dir().join("tokens.json")
 }
 
-fn read_token_file() -> HashMap<String, Tokens> {
-    fs::read(token_file()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+/// An error when there may be logins that cannot be read. A damaged file has none.
+fn read_token_file() -> Result<HashMap<String, Tokens>> {
+    match fs::read(token_file()) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(error) => Err(error).with_context(|| token_file().display().to_string()),
+    }
 }
 
-pub fn load_tokens(key: &str) -> Option<Tokens> {
+/// There may be a login, but it cannot be read right now: a locked keyring, or one that is not
+/// running. Nobody has been signed out.
+#[derive(Debug)]
+pub struct Unreadable(String);
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = t(
+            "Die gespeicherte Anmeldung lässt sich gerade nicht lesen.",
+            "The stored sign-in cannot be read right now.",
+        );
+        write!(f, "{what} {}", self.0)
+    }
+}
+
+impl std::error::Error for Unreadable {}
+
+/// `None` if nobody is signed in under this name.
+pub fn load_tokens(key: &str) -> Result<Option<Tokens>, Unreadable> {
     // The file only has a login when the keyring refused the latest one, so it is the newer of the two.
-    read_token_file().remove(key).or_else(|| {
-        entry(key)
-            .and_then(|entry| entry.get_password().ok())
-            .and_then(|json| serde_json::from_str(&json).ok())
-    })
+    let file = match read_token_file() {
+        Ok(mut all) => match all.remove(key) {
+            Some(tokens) => return Ok(Some(tokens)),
+            None => None,
+        },
+        Err(error) => Some(Unreadable(format!("{error:#}"))),
+    };
+    match (stored(entry(key).map(|entry| entry.get_password()))?, file) {
+        (None, Some(unreadable)) => Err(unreadable),
+        (tokens, _) => Ok(tokens),
+    }
+}
+
+/// What the keyring says, if there is one.
+fn stored(answer: Option<keyring::Result<String>>) -> Result<Option<Tokens>, Unreadable> {
+    match answer {
+        None | Some(Err(keyring::Error::NoEntry)) => Ok(None),
+        Some(Ok(json)) => Ok(serde_json::from_str(&json).ok()),
+        Some(Err(error)) => Err(Unreadable(error.to_string())),
+    }
 }
 
 /// How often each account signed in or out. A request that is still on its way may renew the login
 /// from before that, and it must not come back.
 ///
-/// The lock is held for every change, because without a keyring all accounts are in one file.
+/// The window asks for this lock too, so nobody may wait for a keyring while holding it.
 static ROUNDS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 
-fn rounds() -> MutexGuard<'static, BTreeMap<String, u64>> {
-    ROUNDS.lock().unwrap_or_else(PoisonError::into_inner)
+/// Held for every change of a stored login, because without a keyring all accounts are in one file.
+/// Comes before `ROUNDS`.
+static WRITING: Mutex<()> = Mutex::new(());
+
+/// Logins that are being removed.
+static REMOVALS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+
+fn lock<T>(mutex: &'static Mutex<T>) -> MutexGuard<'static, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What was true of this account before is over.
+fn next_round(key: &str) -> u64 {
+    let mut rounds = lock(&ROUNDS);
+    let round = rounds.entry(key.to_owned()).or_default();
+    *round += 1;
+    *round
 }
 
 /// Ask for it before `load_tokens`, and give it back to `renew_tokens`.
 pub fn round(key: &str) -> u64 {
-    rounds().get(key).copied().unwrap_or_default()
+    lock(&ROUNDS).get(key).copied().unwrap_or_default()
 }
 
 /// Somebody signed in. Returns the round of this login.
 pub fn save_tokens(key: &str, tokens: &Tokens) -> Result<u64> {
-    let mut rounds = rounds();
+    let _writing = lock(&WRITING);
     write_tokens(key, tokens)?;
-    let round = rounds.entry(key.to_owned()).or_default();
-    *round += 1;
-    Ok(*round)
+    Ok(next_round(key))
 }
 
 /// The same login with new tokens. Nothing happens if it is not the current one any more.
-pub fn renew_tokens(key: &str, round: u64, tokens: &Tokens) -> Result<()> {
-    let rounds = rounds();
-    if rounds.get(key).copied().unwrap_or_default() != round {
+pub fn renew_tokens(key: &str, since: u64, tokens: &Tokens) -> Result<()> {
+    let _writing = lock(&WRITING);
+    if round(key) != since {
         return Ok(());
     }
     write_tokens(key, tokens)
@@ -306,31 +360,66 @@ pub fn renew_tokens(key: &str, round: u64, tokens: &Tokens) -> Result<()> {
 fn write_tokens(key: &str, tokens: &Tokens) -> Result<()> {
     if let Some(entry) = entry(key) {
         if entry.set_password(&serde_json::to_string(tokens)?).is_ok() {
-            return forget_in_file(key);
+            // Older ones in a file that cannot even be read do no harm, and the login is safe.
+            if let Err(error) = forget_in_file(key) {
+                eprintln!("amboso: {error:#}");
+            }
+            return Ok(());
         }
         eprintln!("amboso: no system keyring, storing the login in a private file");
     }
-    let mut all = read_token_file();
+    let mut all = read_token_file()?;
     all.insert(key.to_owned(), tokens.clone());
     write_private(&token_file(), &serde_json::to_vec(&all)?)
 }
 
 fn forget_in_file(key: &str) -> Result<()> {
-    let mut all = read_token_file();
+    let mut all = read_token_file()?;
     if all.remove(key).is_some() {
         write_private(&token_file(), &serde_json::to_vec(&all)?)?;
     }
     Ok(())
 }
 
+/// The login is over at once. Removing it may have to wait for the keyring, so it happens on the side.
 pub fn delete_tokens(key: &str) {
-    let mut rounds = rounds();
-    *rounds.entry(key.to_owned()).or_default() += 1;
-    if let Some(entry) = entry(key) {
-        let _ = entry.delete_credential();
-    }
-    if let Err(error) = forget_in_file(key) {
-        eprintln!("amboso: could not remove the stored login: {error:#}");
+    let (key, since) = (key.to_owned(), next_round(key));
+    let removal = std::thread::spawn(move || {
+        let _writing = lock(&WRITING);
+        // Signed in again meanwhile.
+        if round(&key) != since {
+            return;
+        }
+        if let Some(entry) = entry(&key)
+            && let Err(error) = entry.delete_credential()
+            && !matches!(error, keyring::Error::NoEntry)
+        {
+            eprintln!("amboso: could not remove the stored login: {error}");
+        }
+        if let Err(error) = forget_in_file(&key) {
+            eprintln!("amboso: could not remove the stored login: {error:#}");
+        }
+    });
+    lock(&REMOVALS).push(removal);
+}
+
+/// Quitting should not leave a login behind that was signed out. But a keyring that waits for a
+/// password must not keep the app from closing, so this gives up after `limit`.
+pub fn finish_removals(limit: Duration) {
+    let until = Instant::now() + limit;
+    loop {
+        let left = {
+            let mut removals = lock(&REMOVALS);
+            removals.retain(|removal| !removal.is_finished());
+            removals.len()
+        };
+        if left == 0 {
+            return;
+        }
+        if Instant::now() >= until {
+            return eprintln!("amboso: the keyring does not answer, {left} stored logins are still there");
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -403,6 +492,32 @@ mod tests {
         assert_eq!((settings.account(), settings.others.len()), (first, 1));
     }
 
+    /// The keyring is busy with somebody else's login, maybe asking for a password.
+    #[test]
+    fn signing_out_does_not_wait_for_the_keyring() {
+        let tokens = Tokens { access: "a".into(), refresh: "r".into(), expires: None };
+        let round = save_tokens("gone", &tokens).unwrap();
+        save_tokens("back", &tokens).unwrap();
+        let busy = lock(&WRITING);
+        let (done, signed_out) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            delete_tokens("gone");
+            delete_tokens("back");
+            done.send(()).unwrap();
+        });
+        signed_out.recv_timeout(Duration::from_secs(5)).expect("signing out waits");
+        finish_removals(Duration::from_millis(50));
+        assert!(load_tokens("gone").unwrap().is_some(), "quitting waits no longer than it may");
+        // As `save_tokens` does it, which gets its turn first here.
+        write_tokens("back", &tokens).unwrap();
+        next_round("back");
+        drop(busy);
+        renew_tokens("gone", round, &tokens).unwrap();
+        finish_removals(Duration::from_secs(10));
+        assert!(load_tokens("gone").unwrap().is_none(), "still signed in");
+        assert!(load_tokens("back").unwrap().is_some(), "the new login was removed");
+    }
+
     #[test]
     fn a_link_belongs_to_one_server() {
         let account = |server: &str, issuer: Option<&str>| Account {
@@ -414,6 +529,19 @@ mod tests {
         assert!(account("https://a", Some("https://c")).owns("https://c/o/r/pulls/1"));
         assert!(!account("https://a", None).owns("https://a.evil.org/o/r"));
         assert!(!account("https://a", None).owns("https://b/o/r"));
+    }
+
+    #[test]
+    fn a_locked_keyring_is_not_an_ended_login() {
+        let locked = || keyring::Error::NoStorageAccess("locked".into());
+        assert!(stored(Some(Err(locked()))).err().unwrap().to_string().contains("locked"));
+        assert!(stored(Some(Err(keyring::Error::PlatformFailure("no bus".into())))).is_err());
+        assert!(stored(Some(Err(keyring::Error::NoEntry))).unwrap().is_none());
+        assert!(stored(None).unwrap().is_none());
+        let tokens = r#"{"access":"a","refresh":"r","expires":null}"#;
+        assert_eq!(stored(Some(Ok(tokens.into()))).unwrap().unwrap().refresh, "r");
+        // Nothing in there that anybody could sign in with.
+        assert!(stored(Some(Ok("{".into()))).unwrap().is_none());
     }
 }
 
@@ -452,6 +580,11 @@ mod login_tests {
         Arc::new(Client::new(base.into(), base.into(), expired(refresh)).with_key(key.into(), round))
     }
 
+    /// The refresh token on the disk.
+    fn kept(key: &str) -> Option<String> {
+        store::load_tokens(key).unwrap().map(|tokens| tokens.refresh)
+    }
+
     #[test]
     fn many_requests_spend_a_refresh_token_once() {
         let (base, spent) = login_server(Duration::from_millis(30));
@@ -462,7 +595,7 @@ mod login_tests {
             }
         });
         assert_eq!(*spent.lock().unwrap(), HashMap::from([("once".to_owned(), 1)]));
-        assert_eq!(store::load_tokens("once").unwrap().refresh, "oncex");
+        assert_eq!(kept("once").unwrap(), "oncex");
     }
 
     /// A request still renews the login while somebody signs out.
@@ -476,8 +609,8 @@ mod login_tests {
         }
         store::delete_tokens("out");
         busy.join().unwrap().unwrap();
-        let left = store::load_tokens("out").map(|tokens| tokens.refresh);
-        assert_eq!(left, None, "the login is on the disk again");
+        store::finish_removals(Duration::from_secs(10));
+        assert_eq!(kept("out"), None, "the login is on the disk again");
 
         // Signed in again meanwhile: the new login is the one that stays.
         let client = signed_in(&base, "again", "again");
@@ -487,9 +620,9 @@ mod login_tests {
         }
         let newer = signed_in(&base, "again", "newer");
         busy.join().unwrap().unwrap();
-        assert_eq!(store::load_tokens("again").unwrap().refresh, "newer");
+        assert_eq!(kept("again").unwrap(), "newer");
         newer.me().unwrap();
-        assert_eq!(store::load_tokens("again").unwrap().refresh, "newerx");
+        assert_eq!(kept("again").unwrap(), "newerx");
     }
 
     /// Without a keyring all logins are in one file.
@@ -509,8 +642,7 @@ mod login_tests {
                 }
             });
             for name in &names {
-                let kept = store::load_tokens(name).map(|tokens| tokens.refresh);
-                assert_eq!(kept, Some(format!("{name}x")), "round {round}");
+                assert_eq!(kept(name), Some(format!("{name}x")), "round {round}");
                 store::delete_tokens(name);
             }
         }

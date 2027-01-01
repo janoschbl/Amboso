@@ -122,6 +122,11 @@ fn main() {
             }
         })
         .detach();
+        cx.on_app_quit(|_| {
+            store::finish_removals(std::time::Duration::from_secs(3));
+            async {}
+        })
+        .detach();
         cx.activate(true);
     });
 }
