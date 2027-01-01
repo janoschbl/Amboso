@@ -5,7 +5,8 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{icon_button, meta};
+use super::meta;
+use super::press::{Area, Press, Scroller, Seen};
 use crate::i18n::t;
 use crate::store::Review;
 use crate::theme::{c, p};
@@ -15,7 +16,7 @@ pub struct Changed(pub Review);
 
 pub struct Preferences {
     review: Review,
-    focus: FocusHandle,
+    area: Area,
     previous: Option<FocusHandle>,
 }
 
@@ -82,9 +83,9 @@ fn choices() -> [Choice; 5] {
 impl Preferences {
     pub fn new(review: Review, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let previous = window.focused(cx);
-        let focus = cx.focus_handle();
-        focus.focus(window, cx);
-        Self { review, focus, previous }
+        let area = Area::new(cx);
+        area.enter(window, cx);
+        Self { review, area, previous }
     }
 
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -105,8 +106,9 @@ impl Render for Preferences {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = choices().into_iter().enumerate().map(|(index, Choice { id, label, note, of })| {
             let on = *of(&mut self.review);
-            h_flex()
+            let row = h_flex()
                 .w_full()
+                .flex_none()
                 .py(px(12.))
                 .gap(px(20.))
                 .when(index > 0, |this| this.border_t_1().border_color(c(p().border)))
@@ -117,11 +119,13 @@ impl Render for Preferences {
                         .color(c(p().accent))
                         .accessibility_label(label)
                         .on_change(cx.listener(move |this, on: &bool, _, cx| this.set(of, *on, cx))),
-                )
+                );
+            Seen::new(id, row)
         });
-        div()
+        let panel = div()
             .id("settings")
-            .track_focus(&self.focus)
+            .role(Role::Dialog)
+            .aria_label(t("Einstellungen", "Settings"))
             .absolute()
             .inset_0()
             .occlude()
@@ -136,12 +140,12 @@ impl Render for Preferences {
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.close(window, cx)))
             .child(
-                v_flex()
-                    .id("settings-panel")
+                Scroller::new("settings-panel")
+                    .flex()
+                    .flex_col()
                     .w(px(560.))
                     .max_w(relative(0.94))
                     .max_h(relative(0.9))
-                    .overflow_y_scroll()
                     .px(px(22.))
                     .pt(px(16.))
                     .pb(px(10.))
@@ -150,6 +154,7 @@ impl Render for Preferences {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         h_flex()
+                            .flex_none()
                             .justify_between()
                             .child(
                                 div()
@@ -160,7 +165,7 @@ impl Render for Preferences {
                             .child(
                                 // The cross ends where the switches end. The button is 6 px wider, and the cross 3 px
                                 // smaller than its picture.
-                                icon_button("close-settings", "x", t("Schließen", "Close"))
+                                Press::icon("close-settings", "x", t("Schließen", "Close"))
                                     .mr(px(-9.))
                                     .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                             ),
@@ -171,6 +176,7 @@ impl Render for Preferences {
                             .font_weight(FontWeight::SEMIBOLD),
                     )
                     .children(rows),
-            )
+            );
+        self.area.trap(panel)
     }
 }

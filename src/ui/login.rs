@@ -8,6 +8,7 @@ use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::press::{Area, Press, Scroller};
 use super::{avatar, error_line, icon, list_row, meta};
 use crate::api::{Client, Tokens, User};
 use crate::i18n::t;
@@ -36,6 +37,10 @@ pub struct LoginView {
     error: Option<SharedString>,
     /// Who is known already, and whether they are offered: not the one whose login has just ended.
     accounts: Vec<(Account, bool)>,
+    /// Around the button that starts the sign-in, or else the one that stops it.
+    action: Area,
+    /// The field in which the sign-in was started, to go back there if it does not work out.
+    from: Option<FocusHandle>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -67,9 +72,9 @@ impl LoginView {
         server.update(cx, |server, cx| server.focus(window, cx));
         let _subscriptions = [&server, &token]
             .map(|input| {
-                cx.subscribe(input, |this: &mut Self, _, event: &InputEvent, cx| {
+                cx.subscribe_in(input, window, |this: &mut Self, _, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::PressEnter { .. }) {
-                        this.start(cx);
+                        this.start(window, cx);
                     }
                 })
             })
@@ -82,14 +87,34 @@ impl LoginView {
             in_browser: false,
             error,
             accounts,
+            action: Area::new(cx),
+            from: None,
             _subscriptions,
         }
     }
 
-    fn start(&mut self, cx: &mut Context<Self>) {
+    /// The fields and the button go back to how they were.
+    fn stopped(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Whoever went somewhere else meanwhile stays there.
+        let from = self.from.take();
+        if self.action.has_focus(window, cx) {
+            match from {
+                Some(field) => field.focus(window, cx),
+                None => self.action.enter(window, cx),
+            }
+        }
+        cx.notify();
+    }
+
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.cancel.is_some() {
             return;
         }
+        // The button that was pressed gives way to the one that stops it, and that is all that can
+        // be done now.
+        let fields = [self.server.focus_handle(cx), self.token.focus_handle(cx)];
+        self.from = fields.into_iter().find(|field| field.is_focused(window));
+        self.action.enter(window, cx);
         let address = self.server.read(cx).value().to_string();
         let token = self.with_token.then(|| self.token.read(cx).value().trim().to_owned());
         let cancel = Arc::new(AtomicBool::new(false));
@@ -105,7 +130,7 @@ impl LoginView {
         std::thread::spawn(move || {
             let _ = sender.send(connect(&address, token, &known, found, &cancel));
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if server_found.await.is_ok() {
                 let _ = this.update(cx, |this, cx| {
                     // Cancelled by now, and maybe started again.
@@ -116,7 +141,7 @@ impl LoginView {
                 });
             }
             let result = receiver.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 if !this.cancel.as_ref().is_some_and(|current| Arc::ptr_eq(current, &mine)) {
                     return;
                 }
@@ -128,19 +153,19 @@ impl LoginView {
                         this.error = Some(t("Die Anmeldung ist abgestürzt.", "Sign-in crashed.").into())
                     }
                 }
-                cx.notify();
+                this.stopped(window, cx);
             });
         })
         .detach();
     }
 
     /// `false` if it is too late: the new login is being stored and arrives in a moment.
-    fn stop(&mut self, cx: &mut Context<Self>) -> bool {
+    fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.cancel.as_ref().is_some_and(|cancel| cancel.swap(true, Ordering::Relaxed)) {
             return false;
         }
         self.cancel = None;
-        cx.notify();
+        self.stopped(window, cx);
         true
     }
 
@@ -155,8 +180,8 @@ impl LoginView {
     }
 
     /// Go on without the sign-in that may be running.
-    fn leave(&mut self, event: LoginEvent, cx: &mut Context<Self>) {
-        if self.stop(cx) {
+    fn leave(&mut self, event: LoginEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.stop(window, cx) {
             cx.emit(event);
         }
     }
@@ -211,16 +236,16 @@ impl LoginView {
         let offered = self.accounts.iter().filter(|(_, offered)| *offered);
         let rows = offered.enumerate().map(|(index, (account, _))| {
             let key = account.key.clone();
-            list_row(("account", index), false)
-                .items_center()
-                .child(account_label(account))
-                .on_click(cx.listener(move |this, _, _, cx| this.leave(LoginEvent::Pick(key.clone()), cx)))
+            let label = format!("{}, {}", account.me.login, account.host());
+            list_row(("account", index), label, false).items_center().child(account_label(account)).on_click(
+                cx.listener(move |this, _, window, cx| this.leave(LoginEvent::Pick(key.clone()), window, cx)),
+            )
         });
         v_flex()
             .gap(px(6.))
             .child(meta(t("Schon angemeldet", "Already signed in")))
             // Out by the padding of a row, so the pictures are below the text and only the hover goes past it.
-            .child(v_flex().id("accounts").mx(px(-10.)).max_h(px(180.)).overflow_y_scroll().children(rows))
+            .child(Scroller::new("accounts").mx(px(-10.)).max_h(px(180.)).children(rows))
     }
 }
 
@@ -253,7 +278,10 @@ impl Render for LoginView {
                     v_flex()
                         .gap(px(6.))
                         .child(meta(t("Adresse deines Forgejo-Servers", "Address of your Forgejo server")))
-                        .child(Input::new(&self.server).large().disabled(waiting))
+                        .child(Input::new(&self.server).large().disabled(waiting).aria_label(t(
+                            "Adresse deines Forgejo-Servers",
+                            "Address of your Forgejo server",
+                        )))
                         .when(with_token, |this| {
                             this.child(
                                 meta(t(
@@ -265,7 +293,7 @@ impl Render for LoginView {
                             .child(Input::new(&self.token).large().disabled(waiting))
                         }),
                 )
-                .child(if waiting {
+                .child(self.action.wrap(div().child(if waiting {
                     h_flex()
                         .justify_between()
                         .h(px(64.))
@@ -276,8 +304,8 @@ impl Render for LoginView {
                             t("Verbinde…", "Connecting…")
                         }))
                         .child(Button::new("cancel").label(t("Abbrechen", "Cancel")).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.stop(cx);
+                            |this, _, window, cx| {
+                                this.stop(window, cx);
                             },
                         )))
                         .into_any_element()
@@ -295,32 +323,33 @@ impl Render for LoginView {
                                 } else {
                                     t("Im Browser anmelden", "Sign in with browser")
                                 })
-                                .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
+                                .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
                         )
                         .child(
-                            meta(if with_token {
-                                t("Lieber im Browser anmelden", "Sign in with the browser instead")
-                            } else {
-                                t("Lieber ein Token verwenden", "Use a token instead")
-                            })
-                            .id("switch")
-                            .cursor_pointer()
-                            .hover(|style| style.text_color(c(p().text)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.with_token = !this.with_token;
-                                this.error = None;
-                                cx.notify();
-                            })),
+                            h_flex().child(
+                                Press::quiet(
+                                    "switch",
+                                    if with_token {
+                                        t("Lieber im Browser anmelden", "Sign in with the browser instead")
+                                    } else {
+                                        t("Lieber ein Token verwenden", "Use a token instead")
+                                    },
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.with_token = !this.with_token;
+                                    this.error = None;
+                                    cx.notify();
+                                })),
+                            ),
                         )
                         .into_any_element()
-                })
+                })))
                 .when_some(self.error.clone(), |this, error| this.child(error_line(error)))
                 .children(self.accounts.iter().find(|(_, offered)| !offered).map(|(account, _)| {
-                    meta(format!("{} {}", t("Konto entfernen:", "Remove account:"), account.me.login))
-                        .id("remove")
-                        .cursor_pointer()
-                        .hover(|style| style.text_color(c(p().text)))
-                        .on_click(cx.listener(|this, _, _, cx| this.leave(LoginEvent::Remove, cx)))
+                    let label = format!("{} {}", t("Konto entfernen:", "Remove account:"), account.me.login);
+                    h_flex().child(Press::quiet("remove", label).on_click(
+                        cx.listener(|this, _, window, cx| this.leave(LoginEvent::Remove, window, cx)),
+                    ))
                 }))
                 .when(self.accounts.iter().any(|(_, offered)| *offered), |this| {
                     this.child(self.signed_in(cx))
@@ -367,11 +396,11 @@ mod tests {
         cx.update(gpui_kit::init);
         let (view, cx) = cx.add_window_view(|window, cx| LoginView::new(None, None, Vec::new(), window, cx));
         for (stored, stopped) in [(true, false), (false, true)] {
-            view.update(cx, |view, cx| {
+            view.update_in(cx, |view, window, cx| {
                 let cancel = Arc::new(AtomicBool::new(stored));
                 view.cancel = Some(cancel.clone());
                 assert_eq!(view.is_storing(), stored);
-                assert_eq!(view.stop(cx), stopped);
+                assert_eq!(view.stop(window, cx), stopped);
                 assert_eq!(view.cancel.is_none(), stopped);
                 assert!(cancel.load(Ordering::Relaxed));
             });

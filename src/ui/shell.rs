@@ -9,20 +9,21 @@ use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::issue::{Drafts, IssueEvent, IssueView, Jump};
 use super::login::{LoginEvent, LoginView, account_label};
+use super::press::{Area, NextArea, Press, PreviousArea, RowDown, RowUp, Scroller, Walk};
 use super::repo::RepoView;
 use super::settings::{Changed, Preferences};
 use super::viewer::Viewer;
 use super::{
     AskT3, CopyLink, CopyText, OpenLink, OpenSubject, OpenWeb, PickFolder, Prepare, PutAside, RunT3, aim,
-    avatar, button_box, empty, error_line, icon, icon_button, issue_row, list_row, mention_mark, meta,
-    meta_box, numbered, subject_icon, subject_menu,
+    avatar, empty, error_line, icon, issue_row, list_row, mention_mark, meta, meta_box, numbered,
+    subject_icon, subject_menu,
 };
 use crate::api::{
     Client, Issue, Kind, Message, Notification, Preview, Repo, SignedOut, Spot, Subject, Talks, User, Waiting,
@@ -151,6 +152,24 @@ struct Tab {
     /// Restored tabs load when they are first looked at.
     page: Option<Page>,
     _events: Option<Subscription>,
+    /// Of its button in the strip.
+    handle: FocusHandle,
+}
+
+impl Tab {
+    fn new(subject: Subject, cx: &mut App) -> Self {
+        Self { subject, page: None, _events: None, handle: cx.focus_handle() }
+    }
+}
+
+/// The parts of the window in their order. F6 goes from one to the next.
+struct Areas {
+    title: Area,
+    rail: Area,
+    side: Area,
+    strip: Area,
+    /// What can be done without a connection or a login.
+    stuck: Area,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -193,6 +212,7 @@ struct Palette {
     scroll: ScrollHandle,
     search: Search,
     before: Option<FocusHandle>,
+    area: Area,
     _events: Subscription,
 }
 
@@ -328,6 +348,12 @@ pub struct Shell {
     spin: Option<usize>,
     turns: usize,
     focus: FocusHandle,
+    areas: Areas,
+    /// By section.
+    rail_items: [FocusHandle; 4],
+    inbox_walk: Walk,
+    /// The list of the other sections.
+    side_rows: Area,
 }
 
 impl Shell {
@@ -354,7 +380,32 @@ impl Shell {
             }
         })
         .detach();
+        // A row is gone, a button is off, a page was left: on with what was around it, or else with
+        // the open tab. Without this the focus is nowhere and nobody can see that.
+        cx.on_focus_lost(window, |this, window, cx| {
+            let page = this.active.and_then(|index| this.tabs.get(index)).and_then(|tab| tab.page.as_ref());
+            if matches!(page, Some(Page::Issue(view)) if view.read(cx).keeps_focus(window, cx)) {
+                return;
+            }
+            let around = window.focus_lost_restore_target(cx).filter(|handle| *handle != this.focus);
+            match around {
+                Some(handle) => handle.focus(window, cx),
+                None => this.focus_home(window, cx),
+            }
+        })
+        .detach();
+        let inbox_list = ListState::new(0, ListAlignment::Top, px(400.));
         let mut this = Self {
+            areas: Areas {
+                title: Area::new(cx),
+                rail: Area::new(cx),
+                side: Area::new(cx),
+                strip: Area::new(cx),
+                stuck: Area::new(cx),
+            },
+            rail_items: std::array::from_fn(|_| cx.focus_handle()),
+            inbox_walk: Walk::new(&inbox_list, |_, _| true, cx),
+            side_rows: Area::new(cx),
             images,
             login: None,
             session: None,
@@ -365,7 +416,7 @@ impl Shell {
             previews: HashMap::new(),
             waiting: Vec::new(),
             talks: Arc::default(),
-            inbox_list: ListState::new(0, ListAlignment::Top, px(400.)),
+            inbox_list,
             inbox_entries: RefCell::default(),
             inbox_rows: RefCell::default(),
             read: None,
@@ -452,12 +503,14 @@ impl Shell {
                         }
                         Err(error) if error.is::<store::Unreadable>() => {
                             this.resume = Resume::Unreadable(error.to_string().into());
+                            this.enter_stuck(window, cx);
                             cx.notify();
                             false
                         }
                         Err(error) => {
                             // The login may still be good. Keep trying instead of asking for it again.
                             this.offline = Some(format!("{error:#}").into());
+                            this.enter_stuck(window, cx);
                             cx.notify();
                             true
                         }
@@ -562,17 +615,12 @@ impl Shell {
         self.login = None;
         self.resume = Resume::No;
         self.offline = None;
-        self.tabs = self
-            .settings
-            .tabs
-            .iter()
-            .map(|subject| Tab { subject: subject.clone(), page: None, _events: None })
-            .collect();
+        self.tabs = self.settings.tabs.iter().map(|subject| Tab::new(subject.clone(), cx)).collect();
         self.active = None;
         if let Some(index) = self.settings.active_tab.filter(|index| *index < self.tabs.len()) {
             self.activate(index, Jump::Default, window, cx);
         }
-        self.focus.focus(window, cx);
+        self.focus_home(window, cx);
         self.save();
         // Those for somebody else were given up when this account was chosen instead.
         for errand in std::mem::take(&mut self.errands) {
@@ -1085,7 +1133,7 @@ impl Shell {
         if errand.link == instance::INBOX {
             self.cover = Cover::None;
             self.section = Section::Inbox;
-            self.focus.focus(window, cx);
+            self.focus_home(window, cx);
             cx.notify();
             return;
         }
@@ -1195,12 +1243,53 @@ impl Shell {
             return self.activate(index, jump, window, cx);
         }
         if let Some(way) = way {
-            self.tabs[way] = Tab { subject, page: None, _events: None };
+            self.tabs[way] = Tab::new(subject, cx);
             return self.activate(way, jump, window, cx);
         }
         let index = self.active.map_or(self.tabs.len(), |active| active + 1);
-        self.tabs.insert(index, Tab { subject, page: None, _events: None });
+        self.tabs.insert(index, Tab::new(subject, cx));
         self.activate(index, jump, window, cx);
+    }
+
+    /// The open tab in the strip, or the section next to the list. Always something to be seen.
+    fn focus_home(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.is_none() {
+            return self.focus.focus(window, cx);
+        }
+        let tab = self.active.and_then(|index| self.tabs.get(index)).map(|tab| &tab.handle);
+        tab.unwrap_or(&self.rail_items[self.section as usize]).focus(window, cx);
+    }
+
+    /// The buttons there are new, or back after another try. Nothing else can have the focus.
+    fn enter_stuck(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.areas.stuck.has_focus(window, cx) {
+            self.areas.stuck.enter(window, cx);
+        }
+    }
+
+    /// On to the next part of the window. Long lists would be a long way otherwise.
+    fn step_area(&self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if gpui_kit::base::active_focus_trap(window, cx).is_some() {
+            return;
+        }
+        let areas = &self.areas;
+        let mut all = vec![areas.title.clone(), areas.rail.clone(), areas.side.clone()];
+        if let Some(index) = self.active {
+            all.push(areas.strip.clone());
+            match &self.tabs[index].page {
+                Some(Page::Issue(view)) => all.extend(view.read(cx).areas()),
+                Some(Page::Repo(view)) => all.extend(view.read(cx).areas()),
+                None => {}
+            }
+        }
+        let count = all.len() as isize;
+        let now = all.iter().position(|area| area.has_focus(window, cx));
+        let next = match (now, forward) {
+            (Some(now), _) => (now as isize + if forward { 1 } else { -1 }).rem_euclid(count),
+            (None, true) => 0,
+            (None, false) => count - 1,
+        };
+        all[next as usize].enter(window, cx);
     }
 
     fn activate(&mut self, index: usize, mut jump: Jump, window: &mut Window, cx: &mut Context<Self>) {
@@ -1260,7 +1349,7 @@ impl Shell {
         }
         self.active = Some(index);
         self.tab_scroll.scroll_to_item(index);
-        self.focus.focus(window, cx);
+        self.focus_home(window, cx);
         self.save();
         cx.notify();
     }
@@ -1336,7 +1425,7 @@ impl Shell {
         match self.active {
             Some(active) => self.activate(active, Jump::Default, window, cx),
             None => {
-                self.focus.focus(window, cx);
+                self.focus_home(window, cx);
                 self.save();
                 cx.notify();
             }
@@ -1369,7 +1458,7 @@ impl Shell {
         // Gives the focus back first, so that the settings can do the same later.
         match self.cover {
             Cover::Palette(_) => self.toggle_palette(window, cx),
-            Cover::Viewer { .. } => self.focus.focus(window, cx),
+            Cover::Viewer { .. } => self.focus_home(window, cx),
             _ => {}
         }
         let review = self.settings.review;
@@ -1630,6 +1719,10 @@ impl Shell {
             self.activate(*index, Jump::Default, window, cx);
         } else if any.is::<TogglePalette>() {
             self.toggle_palette(window, cx);
+        } else if any.is::<NextArea>() {
+            self.step_area(true, window, cx);
+        } else if any.is::<PreviousArea>() {
+            self.step_area(false, window, cx);
         } else if any.is::<PaletteUp>() {
             self.palette_step(-1, window, cx);
         } else if any.is::<PaletteDown>() {
@@ -1723,7 +1816,10 @@ impl Shell {
     fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let covered = match std::mem::replace(&mut self.cover, Cover::None) {
             Cover::Palette(palette) => {
-                return palette.before.unwrap_or_else(|| self.focus.clone()).focus(window, cx);
+                return match palette.before {
+                    Some(before) => before.focus(window, cx),
+                    None => self.focus_home(window, cx),
+                };
             }
             Cover::None | Cover::LookingUp { .. } => false,
             Cover::Viewer { .. } | Cover::Settings { .. } => true,
@@ -1758,6 +1854,7 @@ impl Shell {
             scroll: ScrollHandle::new(),
             search: Search::Idle,
             before,
+            area: Area::new(cx),
             _events,
         });
     }
@@ -1853,7 +1950,7 @@ impl Shell {
     fn title_bar(&self, session: &Session, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let me = session.me.clone();
         let light = self.settings.light;
-        TitleBar::new()
+        let bar = TitleBar::new()
             .h(px(44.))
             .on_close_window(|_, _, cx| cx.quit())
             .child(
@@ -1877,8 +1974,7 @@ impl Shell {
                     }),
             )
             .child(
-                h_flex()
-                    .id("search")
+                Press::new("search", t("Suchen", "Search"))
                     .w(px(420.))
                     .h(px(30.))
                     .pl(px(8.))
@@ -1886,7 +1982,6 @@ impl Shell {
                     .gap(px(8.))
                     .rounded(px(6.))
                     .bg(c(p().surface))
-                    .cursor_pointer()
                     .hover(|style| style.bg(c(p().row_hover)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(icon("search"))
@@ -1905,7 +2000,7 @@ impl Shell {
                     .justify_end()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
-                        icon_button(
+                        Press::icon(
                             "theme",
                             if light { "moon" } else { "sun" },
                             if light { t("Dunkel", "Dark") } else { t("Hell", "Light") },
@@ -1913,15 +2008,16 @@ impl Shell {
                         .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleTheme), cx)),
                     )
                     .child(
-                        icon_button("settings", "gear", t("Einstellungen", "Settings"))
+                        Press::icon("settings", "gear", t("Einstellungen", "Settings"))
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSettings), cx)),
                     )
                     .child(
-                        icon_button("sign-out", "sign-out", t("Abmelden", "Sign out"))
+                        Press::icon("sign-out", "sign-out", t("Abmelden", "Sign out"))
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(SignOut), cx)),
                     )
                     .child(self.account_button(&me)),
-            )
+            );
+        self.areas.title.wrap(div().w_full().flex_none().child(bar))
     }
 
     /// Your picture. A click on it lists the accounts.
@@ -1935,6 +2031,7 @@ impl Shell {
             .rounded(px(15.))
             .child(avatar(me, 26.))
             .tooltip(t("Konto wechseln", "Switch account"))
+            .accessibility_label(t("Konto wechseln", "Switch account"))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                 let menu = accounts.iter().fold(menu.min_w(px(240.)), |menu, account| {
                     let label = account.clone();
@@ -1964,18 +2061,23 @@ impl Shell {
             (Section::Issues, "issue-opened", "Issues", 0),
             (Section::Repos, "repo", "Repos", 0),
         ];
-        v_flex().w(px(RAIL)).flex_none().px(px(6.)).gap(px(4.)).children(items.into_iter().map(
+        let rail = v_flex().w(px(RAIL)).flex_none().px(px(6.)).gap(px(4.)).children(items.into_iter().map(
             |(section, name, label, count)| {
                 let active = self.section == section;
                 let color = c(if active { p().accent_text } else { p().text_muted });
-                v_flex()
-                    .id(name)
+                let name_of = match count {
+                    0 => label.to_owned(),
+                    count => format!("{label}, {count} {}", t("neu", "new")),
+                };
+                Press::new(name, name_of)
+                    .track(&self.rail_items[section as usize])
+                    .aria_selected(active)
+                    .flex_col()
                     .relative()
-                    .items_center()
+                    .w_full()
                     .py(px(9.))
                     .gap(px(5.))
                     .rounded(px(8.))
-                    .cursor_pointer()
                     .when(active, |this| this.bg(c(p().raised)))
                     .when(!active, |this| this.hover(|style| style.bg(c(p().surface))))
                     .child(icon(name).size(px(20.)).text_color(color))
@@ -2006,7 +2108,8 @@ impl Shell {
                         cx.notify();
                     }))
             },
-        ))
+        ));
+        self.areas.rail.wrap(rail)
     }
 
     fn side_width(&self, window: &Window) -> Pixels {
@@ -2014,10 +2117,27 @@ impl Shell {
         px(self.settings.side_width.unwrap_or(SIDE).min(room).max(SIDE_MIN))
     }
 
-    /// The gap between list and tab. Drag it, or click it twice for the normal width.
-    fn side_edge(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        h_flex()
-            .id("side-edge")
+    /// The gap between list and tab. Drag it or move it with the arrow keys. A double click or the
+    /// Enter key brings back the normal width.
+    fn side_edge(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let width = f32::from(self.side_width(window));
+        let widen = |by: f32| {
+            move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                this.settings.side_width = Some((width + by).clamp(SIDE_MIN, SIDE_MAX));
+                this.save();
+                cx.notify();
+            }
+        };
+        let (wider, narrower) = (widen(20.), widen(-20.));
+        Press::new("side-edge", t("Breite der Liste", "Width of the list"))
+            .role(Role::Splitter)
+            .aria_numeric_value(f64::from(width))
+            .aria_min_numeric_value(f64::from(SIDE_MIN))
+            .aria_max_numeric_value(f64::from(SIDE_MAX))
+            .key_context("Arrows")
+            .on_action(cx.listener(move |this, _: &RowDown, window, cx| wider(this, window, cx)))
+            .on_action(cx.listener(move |this, _: &RowUp, window, cx| narrower(this, window, cx)))
+            .rounded(px(3.))
             .group("side-edge")
             .w(px(6.))
             .h_full()
@@ -2033,7 +2153,7 @@ impl Shell {
             )
             .on_drag(SideEdge, |_, _, _, cx| cx.new(|_| Nothing))
             .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                if event.click_count() == 2 {
+                if event.click_count() == 2 || matches!(event, ClickEvent::Keyboard(_)) {
                     this.settings.side_width = None;
                     cx.notify();
                 }
@@ -2065,12 +2185,12 @@ impl Shell {
                 }
                 Some(repos) => repos
                     .iter()
-                    .enumerate()
-                    .map(|(index, repo)| {
+                    .map(|repo| {
                         let subject = repo_subject(repo);
                         let menu = subject.clone();
                         let open = repo.open_pr_counter;
-                        list_row(index, is_current(&subject))
+                        let name = SharedString::from(repo.full_name.clone());
+                        list_row(name.clone(), name, is_current(&subject))
                             .child(aim::subject(&subject))
                             .child(icon(if repo.private { "lock" } else { "repo" }).mt(px(2.)))
                             .child(
@@ -2094,13 +2214,13 @@ impl Shell {
                             .on_click(move |_, window, cx| {
                                 window.dispatch_action(Box::new(OpenSubject(subject.clone())), cx);
                             })
-                            .context_menu(move |this, _, _| subject_menu(this, &menu))
+                            .menu(move |this, _, _| subject_menu(this, &menu))
                             .into_any_element()
                     })
                     .collect(),
             },
         };
-        v_flex()
+        let side = v_flex()
             .w(self.side_width(window))
             .flex_none()
             .h_full()
@@ -2126,7 +2246,7 @@ impl Shell {
                     .when(self.section == Section::Inbox, |this| {
                         let show_read = !self.settings.unread_only;
                         this.child(
-                            icon_button(
+                            Press::icon(
                                 "show-read",
                                 "eye",
                                 if show_read {
@@ -2145,7 +2265,7 @@ impl Shell {
                             })),
                         )
                         .child(
-                            icon_button(
+                            Press::icon(
                                 "read-all",
                                 "check",
                                 t("Alle als gelesen markieren", "Mark all as read"),
@@ -2154,7 +2274,7 @@ impl Shell {
                         )
                     })
                     .child(
-                        button_box("refresh", t("Aktualisieren", "Refresh"))
+                        Press::icon_box("refresh", t("Aktualisieren", "Refresh"))
                             .active(|style| style.bg(c(p().border_strong)))
                             .child(match self.spin {
                                 Some(turn) => icon("sync")
@@ -2176,16 +2296,14 @@ impl Shell {
                 div().flex_1().min_h_0().px(px(8.)).child(self.inbox(cx)).into_any_element()
             } else {
                 // One scroll position per section.
-                div()
-                    .id(("side", self.section as usize))
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
+                let rows = Scroller::new(("side", self.section as usize))
+                    .size_full()
                     .px(px(8.))
                     .pb(px(8.))
-                    .children(body)
-                    .into_any_element()
-            })
+                    .children(body);
+                self.side_rows.rows(div().flex_1().min_h_0().child(rows)).into_any_element()
+            });
+        self.areas.side.wrap(side)
     }
 
     /// The unread ones alone until the read ones are there.
@@ -2266,17 +2384,19 @@ impl Shell {
             self.inbox_list.scroll_to(before);
             self.inbox_rows.replace(rows);
         }
-        list(self.inbox_list.clone(), cx.processor(Self::inbox_row)).size_full().into_any_element()
+        let rows = list(self.inbox_list.clone(), cx.processor(Self::inbox_row)).size_full();
+        self.inbox_walk.wrap(true, div().size_full().child(rows)).into_any_element()
     }
 
     fn inbox_row(&mut self, index: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let entry = self.inbox_entries.borrow().get(index).cloned();
-        match entry {
+        let row = match entry {
             Some(Entry::Title(group, count)) => self.group_head(index, group, count, cx),
             Some(Entry::Waiting(index, unread)) => self.waiting_row(index, unread, cx),
             Some(Entry::News(index)) => self.news_row(index, cx),
             None => div().into_any_element(),
-        }
+        };
+        self.inbox_walk.row(index, row)
     }
 
     /// Click to fold the group away, and again to get it back.
@@ -2286,14 +2406,13 @@ impl Shell {
             .pt(px(if index == 0 { 0. } else { 12. }))
             .pb(px(2.))
             .child(
-                h_flex()
-                    .id(("group", group as usize))
+                Press::new(("group", group as usize), format!("{}, {count}", group.title()))
+                    .aria_expanded(!folded)
                     .w_full()
                     .gap(px(10.))
                     .px(px(10.))
                     .py(px(4.))
                     .rounded(px(6.))
-                    .cursor_pointer()
                     .hover(|style| style.bg(c(p().row_hover)))
                     // The margin makes it as wide as the icons of the rows, so the title is above their text.
                     .child(
@@ -2332,7 +2451,9 @@ impl Shell {
         let jump = last.map_or(Jump::Default, |word| Jump::Comment(word.id));
         let (target, aside, menu) = (subject.clone(), subject.clone(), subject.clone());
         inbox_card(
-            ("waiting", index),
+            // Not its place, which changes with everything new.
+            SharedString::from(format!("waiting-{}-{}", subject.repo, subject.number)),
+            format!("#{} {}, {}", subject.number, subject.title, subject.repo),
             self.is_active(&subject),
             subject_icon(&subject),
             subject.repo.clone(),
@@ -2348,7 +2469,7 @@ impl Shell {
             MouseButton::Middle,
             cx.listener(move |this, _, window, cx| this.put_aside(&aside, window, cx)),
         )
-        .context_menu(move |this, _, _| {
+        .menu(move |this, _, _| {
             subject_menu(this, &menu).separator().menu(
                 t("Ausblenden, bis es etwas Neues gibt", "Hide until something new"),
                 Box::new(PutAside(menu.clone())),
@@ -2378,6 +2499,10 @@ impl Shell {
             .map(|preview| (preview.user.clone(), preview.text.clone(), preview.mention));
         let row = inbox_card(
             ("notification", id as usize),
+            match &target {
+                Some(subject) => format!("#{} {}, {}", subject.number, subject.title, subject.repo),
+                None => format!("{}, {}", item.subject.title, item.repository.full_name),
+            },
             target.as_ref().is_some_and(|target| self.is_active(target)),
             mark,
             item.repository.full_name.clone(),
@@ -2395,7 +2520,18 @@ impl Shell {
         );
         match target {
             Some(subject) => {
-                row.context_menu(move |this, _, _| subject_menu(this, &subject)).into_any_element()
+                // What the middle mouse button does without opening it.
+                let (view, unread) = (cx.entity(), item.unread);
+                row.menu(move |this, _, _| {
+                    let view = view.clone();
+                    subject_menu(this, &subject).when(unread, |menu| {
+                        let label = t("Als gelesen markieren", "Mark as read");
+                        menu.separator().item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                            view.update(cx, |this, cx| this.mark_read(id, window, cx));
+                        }))
+                    })
+                })
+                .into_any_element()
             }
             None => row.into_any_element(),
         }
@@ -2405,17 +2541,13 @@ impl Shell {
         let shell = cx.entity();
         let room = super::ROOM.load(std::sync::atomic::Ordering::Relaxed) as f32;
         let titles = room / self.tabs.len().max(1) as f32 > TAB_TITLE;
-        h_flex()
-            .id("tabs")
-            .flex_none()
-            .w_full()
-            .h(px(40.))
+        let strip = Scroller::row("tabs")
+            .track(&self.tab_scroll)
+            .size_full()
             .px(px(8.))
             .gap(px(2.))
             .border_b_1()
             .border_color(c(p().border))
-            .overflow_x_scroll()
-            .track_scroll(&self.tab_scroll)
             .children(self.tabs.iter().enumerate().map(|(index, tab)| {
                 let active = self.active == Some(index);
                 let subject = &tab.subject;
@@ -2436,39 +2568,31 @@ impl Shell {
                 let shell = shell.clone();
                 let menu_subject = subject.clone();
                 let fill = if active { p().raised } else { p().row_hover };
-                h_flex()
-                    .id(("tab", index))
-                    .group("tab")
-                    .relative()
-                    // Like in a browser: all tabs get narrower together, and only then they scroll.
-                    .flex_basis(px(TAB))
-                    .flex_shrink(1.)
-                    .min_w(px(match &number {
-                        // Icon, number, dot or cross.
-                        Some(number) => 54. + 9. * number.len() as f32 + if active { 14. } else { 0. },
-                        None => TAB_TITLE,
-                    }))
+                let close_label = format!("{}: {tip}", t("Schließen", "Close"));
+                let press = Press::new(("tab", index), tip.clone())
+                    .role(Role::Tab)
+                    .aria_selected(active)
+                    .track(&tab.handle)
+                    .size_full()
                     .overflow_hidden()
-                    .h(px(30.))
                     .px(px(8.))
+                    // The cross lies there.
+                    .when(active, |this| this.pr(px(34.)))
                     .gap(px(6.))
                     .rounded(px(6.))
-                    .cursor_pointer()
                     .text_color(c(if active { p().text } else { p().text_muted }))
                     .when(active, |this| this.bg(c(p().raised)))
-                    .when(!active, |this| this.hover(|style| style.bg(c(p().row_hover))))
-                    .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                    })
+                    .when(!active, |this| this.group_hover("tab", |style| style.bg(c(p().row_hover))))
+                    .tip(tip)
                     .child(aim::subject(subject))
                     .child(subject_icon(subject))
-                    .children(number.map(|number| {
+                    .children(number.as_ref().map(|number| {
                         div()
                             .flex_none()
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c(if active { p().text } else { p().text_soft }))
-                            .child(number)
+                            .child(number.clone())
                     }))
                     .child(
                         div()
@@ -2481,41 +2605,12 @@ impl Shell {
                     .when(news, |this| {
                         this.child(div().size(px(7.)).flex_none().rounded_full().bg(c(p().accent)))
                     })
-                    .child(
-                        div()
-                            .id("close")
-                            .size(px(20.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(4.))
-                            // Takes no room in the others, it lies on top of the title.
-                            .when(!active, |this| {
-                                this.absolute()
-                                    .right(px(5.))
-                                    .top(px(5.))
-                                    .bg(c(fill))
-                                    .invisible()
-                                    .group_hover("tab", |style| style.visible())
-                            })
-                            .hover(|style| style.bg(c(p().border_strong)))
-                            .child(icon("x").size(px(14.)))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.close(index, window, cx);
-                            })),
-                    )
                     .on_click(
                         cx.listener(move |this, _, window, cx| {
                             this.activate(index, Jump::Default, window, cx)
                         }),
                     )
-                    .on_mouse_down(
-                        MouseButton::Middle,
-                        cx.listener(move |this, _, window, cx| this.close(index, window, cx)),
-                    )
-                    .context_menu(move |menu, _, _| {
+                    .menu(move |menu, _, _| {
                         let item = |label, run: fn(&mut Shell, usize, &mut Window, &mut Context<Shell>)| {
                             let shell = shell.clone();
                             PopupMenuItem::new(label).on_click(move |_, window, cx| {
@@ -2531,8 +2626,48 @@ impl Shell {
                             }))
                             .separator()
                             .map(|menu| subject_menu(menu, &menu_subject))
-                    })
-            }))
+                    });
+                let close =
+                    Press::icon_box(("close", index), close_label)
+                        .absolute()
+                        .top(px(5.))
+                        .size(px(20.))
+                        .rounded(px(4.))
+                        .hover(|style| style.bg(c(p().border_strong)))
+                        .child(icon("x").size(px(14.)))
+                        // Takes no room in the others, it lies on top of the title.
+                        .map(|this| {
+                            if active {
+                                this.right(px(8.))
+                            } else {
+                                this.right(px(5.)).bg(c(fill)).shy("tab")
+                            }
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            // The tab is right behind it.
+                            cx.stop_propagation();
+                            this.close(index, window, cx);
+                        }));
+                div()
+                    .group("tab")
+                    .relative()
+                    // Like in a browser: all tabs get narrower together, and only then they scroll.
+                    .flex_basis(px(TAB))
+                    .flex_shrink(1.)
+                    .min_w(px(match &number {
+                        // Icon, number, dot or cross.
+                        Some(number) => 54. + 9. * number.len() as f32 + if active { 14. } else { 0. },
+                        None => TAB_TITLE,
+                    }))
+                    .h(px(30.))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, window, cx| this.close(index, window, cx)),
+                    )
+                    .child(press)
+                    .child(close)
+            }));
+        self.areas.strip.wrap(div().flex_none().w_full().h(px(40.)).child(strip))
     }
 
     fn main(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -2572,72 +2707,80 @@ impl Shell {
                 }),
             )
             .child(
-                v_flex()
-                    .key_context("Palette")
-                    .w(px(620.))
-                    .max_h(px(520.))
-                    .rounded(px(10.))
-                    .bg(c(p().popup))
-                    .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .flex_none()
-                            .p(px(8.))
-                            .border_b_1()
-                            .border_color(c(p().border_strong))
-                            .child(Input::new(&palette.input).appearance(false).prefix(icon("search"))),
-                    )
-                    .child(
-                        v_flex()
-                            .id("results")
-                            .flex_1()
-                            .min_h_0()
-                            .p(px(6.))
-                            .overflow_y_scroll()
-                            .track_scroll(&palette.scroll)
-                            .when(none, |this| {
-                                this.children(
-                                    match palette.search {
-                                        Search::Idle => Some(t("Tippe, um zu suchen.", "Type to search.")),
-                                        Search::Running { .. } => Some(t("Sucht…", "Searching…")),
-                                        Search::Done => Some(t("Nichts gefunden.", "Nothing found.")),
-                                        Search::Failed(_) => None,
-                                    }
-                                    .map(empty),
-                                )
-                            })
-                            .children(items.into_iter().enumerate().map(|(index, subject)| {
-                                let place = match subject.number {
-                                    0 => String::new(),
-                                    number => format!("{} #{number}", subject.repo),
-                                };
-                                let title = if subject.number == 0 { &subject.repo } else { &subject.title };
-                                h_flex()
-                                    .id(index)
-                                    .relative()
-                                    .flex_none()
-                                    .h(px(36.))
-                                    .px(px(10.))
-                                    .gap(px(10.))
-                                    .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .when(index == at, |this| this.bg(c(p().popup_hover)))
-                                    .hover(|style| style.bg(c(p().popup_hover)))
-                                    .child(aim::subject(&subject))
-                                    .child(subject_icon(&subject))
-                                    .child(div().flex_1().min_w_0().truncate().child(title.clone()))
-                                    .child(meta(place).flex_none())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.pick(subject.clone(), window, cx);
-                                    }))
-                            }))
-                            // Below what is known without the server.
-                            .children(match &palette.search {
-                                Search::Failed(error) => Some(error_line(error.clone()).p(px(10.))),
-                                _ => None,
-                            }),
-                    ),
+                palette.area.trap(
+                    v_flex()
+                        .id("palette")
+                        .key_context("Palette")
+                        .w(px(620.))
+                        .max_h(px(520.))
+                        .rounded(px(10.))
+                        .bg(c(p().popup))
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex_none()
+                                .p(px(8.))
+                                .border_b_1()
+                                .border_color(c(p().border_strong))
+                                .child(Input::new(&palette.input).appearance(false).prefix(icon("search"))),
+                        )
+                        .child(
+                            v_flex()
+                                .id("results")
+                                .flex_1()
+                                .min_h_0()
+                                .p(px(6.))
+                                .overflow_y_scroll()
+                                .track_scroll(&palette.scroll)
+                                .when(none, |this| {
+                                    this.children(
+                                        match palette.search {
+                                            Search::Idle => {
+                                                Some(t("Tippe, um zu suchen.", "Type to search."))
+                                            }
+                                            Search::Running { .. } => Some(t("Sucht…", "Searching…")),
+                                            Search::Done => Some(t("Nichts gefunden.", "Nothing found.")),
+                                            Search::Failed(_) => None,
+                                        }
+                                        .map(empty),
+                                    )
+                                })
+                                .children(items.into_iter().enumerate().map(|(index, subject)| {
+                                    let place = match subject.number {
+                                        0 => String::new(),
+                                        number => format!("{} #{number}", subject.repo),
+                                    };
+                                    let title =
+                                        if subject.number == 0 { &subject.repo } else { &subject.title };
+                                    // The focus stays in the text field, the arrow keys choose.
+                                    Press::new(index, format!("{title} {place}"))
+                                        .role(Role::ListBoxOption)
+                                        .aria_selected(index == at)
+                                        .leave_focus()
+                                        .relative()
+                                        .flex_none()
+                                        .h(px(36.))
+                                        .px(px(10.))
+                                        .gap(px(10.))
+                                        .rounded(px(6.))
+                                        .when(index == at, |this| this.bg(c(p().popup_hover)))
+                                        .hover(|style| style.bg(c(p().popup_hover)))
+                                        .child(aim::subject(&subject))
+                                        .child(subject_icon(&subject))
+                                        .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+                                        .child(meta(place).flex_none())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.pick(subject.clone(), window, cx);
+                                        }))
+                                }))
+                                // Below what is known without the server.
+                                .children(match &palette.search {
+                                    Search::Failed(error) => Some(error_line(error.clone()).p(px(10.))),
+                                    _ => None,
+                                }),
+                        ),
+                ),
             )
     }
 }
@@ -2646,6 +2789,7 @@ impl Shell {
 #[allow(clippy::too_many_arguments)]
 fn inbox_card(
     id: impl Into<ElementId>,
+    label: String,
     active: bool,
     mark: Svg,
     repo: String,
@@ -2654,9 +2798,9 @@ fn inbox_card(
     unread: bool,
     note: Option<&'static str>,
     says: Option<(User, String, bool)>,
-) -> Stateful<Div> {
+) -> Press {
     let mention = says.as_ref().is_some_and(|(_, _, mention)| *mention);
-    list_row(id, active).child(div().pt(px(2.)).child(mark)).child(
+    list_row(id, label, active).child(div().pt(px(2.)).child(mark)).child(
         v_flex()
             .flex_1()
             .min_w_0()
@@ -2796,9 +2940,11 @@ fn groups(
             v_flex()
                 .when(group > 0, |this| this.mt(px(18.)))
                 .child(meta(*title).px(px(10.)).pb(px(6.)).font_weight(FontWeight::SEMIBOLD))
-                .children(issues.iter().enumerate().map(|(index, issue)| {
-                    let active = is_current(&issue.subject(""));
-                    issue_row(("issue", group * 1000 + index), issue, "", true, me, active)
+                .children(issues.iter().map(|issue| {
+                    let subject = issue.subject("");
+                    let active = is_current(&subject);
+                    let id = SharedString::from(format!("{group}-{}-{}", subject.repo, subject.number));
+                    issue_row(id, issue, "", true, me, active)
                 }))
                 .into_any_element()
         })
@@ -2818,7 +2964,12 @@ fn welcome() -> impl IntoElement {
             .child(key("Ctrl 1 … 9", t("Direkt zu einem Tab", "Straight to a tab")))
             .child(key("Ctrl W", t("Tab schließen", "Close tab")))
             .child(key("Ctrl Shift T", t("Tab zurückholen", "Bring a tab back")))
-            .child(key("Alt 1 … 4", t("Eingang, Pulls, Issues, Repos", "Inbox, pulls, issues, repos"))),
+            .child(key("Alt 1 … 4", t("Eingang, Pulls, Issues, Repos", "Inbox, pulls, issues, repos")))
+            .child(key("F6", t("Nächster Bereich im Fenster", "Next part of the window")))
+            .child(key(
+                "Shift F10",
+                t("Menü wie mit der rechten Maustaste", "Menu of the right mouse button"),
+            )),
     )
 }
 
@@ -2891,30 +3042,32 @@ impl Render for Shell {
                             )
                         }))
                         .child(
-                            h_flex()
-                                .gap(px(8.))
-                                .when(locked.is_some(), |this| {
-                                    this.child(
-                                        Button::new("read-again")
-                                            .primary()
+                            self.areas.stuck.wrap(
+                                h_flex()
+                                    .gap(px(8.))
+                                    .when(locked.is_some(), |this| {
+                                        this.child(
+                                            Button::new("read-again")
+                                                .primary()
+                                                .h(px(28.))
+                                                .px(px(12.))
+                                                .label(t("Nochmal versuchen", "Try again"))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.resume(window, cx);
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("other-server")
                                             .h(px(28.))
                                             .px(px(12.))
-                                            .label(t("Nochmal versuchen", "Try again"))
+                                            .label(t("Anders anmelden", "Sign in differently"))
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.resume(window, cx);
-                                                cx.notify();
+                                                this.show_login(None, window, cx)
                                             })),
-                                    )
-                                })
-                                .child(
-                                    Button::new("other-server")
-                                        .h(px(28.))
-                                        .px(px(12.))
-                                        .label(t("Anders anmelden", "Sign in differently"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.show_login(None, window, cx)
-                                        })),
-                                ),
+                                    ),
+                            ),
                         ),
                     None => empty(t("Verbinde…", "Connecting…")),
                 }),
@@ -2941,15 +3094,15 @@ impl Render for Shell {
                     .on_drop(cx.listener(|this, _: &SideEdge, _, _| this.save()))
                     .child(self.rail(cx))
                     .child(self.side(window, cx))
-                    .child(self.side_edge(cx))
+                    .child(self.side_edge(window, cx))
                     .child(self.main(cx)),
             )
             .children((!matches!(self.cover, Cover::None | Cover::LookingUp { .. })).then(aim::cover))
             .children(self.cover.palette().map(|palette| self.palette_view(palette, cx)))
             .children(self.notice.clone().map(|(text, error)| {
                 div().absolute().bottom(px(76.)).left_0().right_0().flex().justify_center().child(
-                    div()
-                        .id("notice")
+                    // A button, because a click puts it away.
+                    Press::new("notice", text.clone())
                         .occlude()
                         .max_w(px(560.))
                         .px(px(14.))
@@ -2958,7 +3111,6 @@ impl Render for Shell {
                         .bg(c(p().popup))
                         .border_1()
                         .border_color(c(p().border_strong))
-                        .cursor_pointer()
                         .map(|this| if error { this.child(error_line(text)) } else { this.child(text) })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.notice = None;
@@ -3241,7 +3393,10 @@ mod states {
             shell.toggle_palette(window, cx);
             assert!(shell.cover.palette().is_some());
             shell.step(1, window, cx);
-            assert!(matches!(shell.cover, Cover::None) && shell.focus.is_focused(window));
+            assert!(
+                matches!(shell.cover, Cover::None)
+                    && shell.tabs[shell.active.unwrap()].handle.is_focused(window)
+            );
             shell.toggle_palette(window, cx);
             shell.toggle_settings(window, cx);
             assert!(matches!(shell.cover, Cover::Settings { .. }));
@@ -3336,6 +3491,38 @@ mod states {
                 assert_eq!(shell.login.is_some(), storing);
                 assert_eq!(shell.errands.len() == 1, storing, "it waits for the login");
             }
+        });
+    }
+
+    /// The parts of the window that F6 goes through are not there yet.
+    #[gpui_kit::test]
+    fn the_sign_in_keeps_the_focus(cx: &mut TestAppContext) {
+        let mut test = start(cx, Arc::new(|_, _| None));
+        test.go(|shell, window, cx| shell.show_login(None, window, cx));
+        test.cx.run_until_parked();
+        let before = test.cx.update(|window, cx| window.focused(cx));
+        assert!(before.is_some());
+        for action in [&super::NextArea as &dyn gpui_kit::Action, &super::PreviousArea] {
+            test.go(|shell, window, cx| shell.act(action, window, cx));
+            test.cx.run_until_parked();
+            assert!(test.cx.update(|window, cx| window.focused(cx)) == before);
+        }
+        test.go(|shell, window, _| assert!(!shell.focus.is_focused(window), "in the field for the address"));
+    }
+
+    #[gpui_kit::test]
+    fn a_locked_keyring_offers_its_buttons(cx: &mut TestAppContext) {
+        let mut test = start(cx, Arc::new(|_, _| None));
+        test.go(|shell, window, cx| {
+            shell.end_session(window, cx);
+            shell.resume = super::Resume::Unreadable("locked".into());
+            shell.enter_stuck(window, cx);
+            cx.notify();
+        });
+        test.cx.run_until_parked();
+        test.go(|shell, window, cx| {
+            let stuck = &shell.areas.stuck;
+            assert!(stuck.has_focus(window, cx) && !stuck.is_focused(window));
         });
     }
 }
