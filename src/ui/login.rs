@@ -172,8 +172,8 @@ fn connect(
         .iter()
         .find(|account| account.is(&server.base, &user.login))
         .map_or_else(|| store::account_key(&server.base, &user.login), |account| account.key.clone());
-    store::save_tokens(&key, &tokens)?;
-    Ok((Arc::new(client.with_key(key)), user))
+    let round = store::save_tokens(&key, &tokens)?;
+    Ok((Arc::new(client.with_key(key, round)), user))
 }
 
 impl LoginView {

@@ -610,16 +610,18 @@ pub struct Client {
     pub issuer: String,
     /// The name this login is stored under.
     pub key: String,
+    /// Which login of this account it is, see `store::round`.
+    round: u64,
     tokens: Mutex<Tokens>,
 }
 
 impl Client {
     pub fn new(base: String, issuer: String, tokens: Tokens) -> Self {
-        Self { key: base.clone(), base, issuer, tokens: Mutex::new(tokens) }
+        Self { key: base.clone(), base, issuer, round: 0, tokens: Mutex::new(tokens) }
     }
 
-    pub fn with_key(self, key: String) -> Self {
-        Self { key, ..self }
+    pub fn with_key(self, key: String, round: u64) -> Self {
+        Self { key, round, ..self }
     }
 
     fn lock(&self) -> MutexGuard<'_, Tokens> {
@@ -647,7 +649,7 @@ impl Client {
             ],
         )?;
         *tokens = fresh;
-        if let Err(error) = store::save_tokens(&self.key, &tokens) {
+        if let Err(error) = store::renew_tokens(&self.key, self.round, &tokens) {
             eprintln!("amboso: could not store the renewed login: {error:#}");
         }
         Ok(tokens.access.clone())
@@ -1316,9 +1318,51 @@ impl HttpClient for ImageHttp {
     }
 }
 
+/// Answers every request of a test with what `answer` makes of its first line and its body.
+#[cfg(test)]
+pub fn serve(answer: impl Fn(&str, &[u8]) -> String + Send + Sync + 'static) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let answer = std::sync::Arc::new(answer);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (mut stream, answer) = (stream.unwrap(), answer.clone());
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    if reader.read_line(&mut head).unwrap_or(0) == 0 {
+                        return;
+                    }
+                }
+                let size = head.lines().find_map(|line| {
+                    line.to_lowercase().strip_prefix("content-length: ").and_then(|size| size.parse().ok())
+                });
+                let mut body = vec![0; size.unwrap_or(0)];
+                reader.read_exact(&mut body).unwrap();
+                let text = answer(head.lines().next().unwrap(), &body);
+                // No answer stands for a server that fails.
+                let status = if text.is_empty() { 500 } else { 200 };
+                let size = text.len();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n{text}"
+                );
+            });
+        }
+    });
+    base
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
     use super::{Client, Event, Kind, Notification, Tokens, read_talk, side_by_side};
+    use crate::store;
 
     fn event(id: i64, kind: &str, user: &str, body: &str) -> Event {
         serde_json::from_value(serde_json::json!({
@@ -1499,5 +1543,94 @@ mod tests {
             "url":"https://x/api/v1/repos/o/r/git/commits/abc","latest_comment_url":"","state":null}}"#;
         let notification: Notification = serde_json::from_str(json).unwrap();
         assert!(notification.target().is_none());
+    }
+
+    /// Hands out logins and remembers how often each refresh token was spent.
+    fn login_server(wait: Duration) -> (String, Arc<Mutex<HashMap<String, usize>>>) {
+        let spent: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
+        let seen = spent.clone();
+        let base = super::serve(move |_, body| {
+            let body = String::from_utf8_lossy(body);
+            let Some((_, token)) = body.split_once("refresh_token=") else {
+                return r#"{"login":"me"}"#.into();
+            };
+            *seen.lock().unwrap().entry(token.to_owned()).or_default() += 1;
+            std::thread::sleep(wait);
+            format!(r#"{{"access_token":"a-{token}+","refresh_token":"{token}x","expires_in":3600}}"#)
+        });
+        (base, spent)
+    }
+
+    fn expired(refresh: &str) -> Tokens {
+        Tokens { access: "old".into(), refresh: refresh.into(), expires: Some(chrono::DateTime::UNIX_EPOCH) }
+    }
+
+    fn signed_in(base: &str, key: &str, refresh: &str) -> Arc<Client> {
+        let round = store::save_tokens(key, &expired(refresh)).unwrap();
+        Arc::new(Client::new(base.into(), base.into(), expired(refresh)).with_key(key.into(), round))
+    }
+
+    #[test]
+    fn many_requests_spend_a_refresh_token_once() {
+        let (base, spent) = login_server(Duration::from_millis(30));
+        let client = signed_in(&base, "once", "once");
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| client.me().unwrap());
+            }
+        });
+        assert_eq!(*spent.lock().unwrap(), HashMap::from([("once".to_owned(), 1)]));
+        assert_eq!(store::load_tokens("once").unwrap().refresh, "oncex");
+    }
+
+    /// A request still renews the login while somebody signs out.
+    #[test]
+    fn a_login_does_not_come_back_after_signing_out() {
+        let (base, spent) = login_server(Duration::from_millis(300));
+        let client = signed_in(&base, "out", "out");
+        let busy = std::thread::spawn(move || client.me().map(drop));
+        while !spent.lock().unwrap().contains_key("out") {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        store::delete_tokens("out");
+        busy.join().unwrap().unwrap();
+        let left = store::load_tokens("out").map(|tokens| tokens.refresh);
+        assert_eq!(left, None, "the login is on the disk again");
+
+        // Signed in again meanwhile: the new login is the one that stays.
+        let client = signed_in(&base, "again", "again");
+        let busy = std::thread::spawn(move || client.me().map(drop));
+        while !spent.lock().unwrap().contains_key("again") {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let newer = signed_in(&base, "again", "newer");
+        busy.join().unwrap().unwrap();
+        assert_eq!(store::load_tokens("again").unwrap().refresh, "newer");
+        newer.me().unwrap();
+        assert_eq!(store::load_tokens("again").unwrap().refresh, "newerx");
+    }
+
+    /// Without a keyring all logins are in one file.
+    #[test]
+    fn logins_renewed_at_the_same_time_all_stay() {
+        let (base, _) = login_server(Duration::ZERO);
+        for round in 0..20 {
+            let names: Vec<String> = (0..6).map(|n| format!("user{n}r{round}")).collect();
+            let clients: Vec<_> = names.iter().map(|name| signed_in(&base, name, name)).collect();
+            let start = std::sync::Barrier::new(clients.len());
+            std::thread::scope(|scope| {
+                for client in &clients {
+                    scope.spawn(|| {
+                        start.wait();
+                        client.me().unwrap();
+                    });
+                }
+            });
+            for name in &names {
+                let kept = store::load_tokens(name).map(|tokens| tokens.refresh);
+                assert_eq!(kept, Some(format!("{name}x")), "round {round}");
+                store::delete_tokens(name);
+            }
+        }
     }
 }
