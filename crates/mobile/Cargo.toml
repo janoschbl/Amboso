@@ -1,0 +1,20 @@
+[package]
+name = "amboso-mobile"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "The Rust half of the Amboso phone app"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+amboso-core = { path = "../core" }
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

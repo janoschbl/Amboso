@@ -25,11 +25,11 @@ use super::{
     meta_box, numbered, subject_icon, subject_menu,
 };
 use crate::api::{
-    Client, ImageHttp, Issue, Kind, Message, Notification, Preview, Repo, SignedOut, Spot, Subject, Talks,
-    User, Waiting,
+    Client, Issue, Kind, Message, Notification, Preview, Repo, SignedOut, Spot, Subject, Talks, User, Waiting,
 };
 use crate::history::Place;
 use crate::i18n::{ago, t};
+use crate::images::ImageHttp;
 use crate::instance::{self, Errand};
 use crate::markdown::{IMAGE_LINK, Media, VIDEO_LINK, media_name};
 use crate::store::{self, Settings};

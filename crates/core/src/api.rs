@@ -1,11 +1,10 @@
 //! Blocking Forgejo REST client. Call it from the background executor.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
-use gpui_kit::http_client::{self, AsyncBody, HttpClient};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -13,8 +12,7 @@ use ureq::http;
 
 use crate::i18n::t;
 use crate::markdown::Media;
-use crate::video::Part;
-use crate::{auth, markdown, store};
+use crate::{auth, markdown};
 
 const PAGE: usize = 50;
 const MAX_PAGES: usize = 40;
@@ -28,6 +26,26 @@ pub struct Tokens {
     pub refresh: String,
     #[serde(default)]
     pub expires: Option<DateTime<Utc>>,
+}
+
+/// Stores a renewed login: its name, which login of this account it is, and the tokens. Refresh tokens work once, so losing one ends the session.
+type Keep = fn(&str, u64, &Tokens) -> Result<()>;
+static KEEP: OnceLock<Keep> = OnceLock::new();
+
+/// Every app has its own safe place for logins and names it once at the start.
+pub fn keep_tokens_with(save: Keep) {
+    let _ = KEEP.set(save);
+}
+
+fn keep(key: &str, round: u64, tokens: &Tokens) -> Result<()> {
+    KEEP.get().map_or(Ok(()), |save| save(key, round, tokens))
+}
+
+/// Some bytes of a file. A server that cannot send parts sends everything from the start.
+pub struct Part {
+    pub start: u64,
+    pub total: u64,
+    pub bytes: Vec<u8>,
 }
 
 /// Forgejo writes `null` where a list or text is empty.
@@ -531,13 +549,13 @@ fn agent() -> &'static ureq::Agent {
     })
 }
 
-struct Reply {
-    status: u16,
-    headers: http::HeaderMap,
-    body: Vec<u8>,
+pub struct Reply {
+    pub status: u16,
+    pub headers: http::HeaderMap,
+    pub body: Vec<u8>,
 }
 
-fn send(method: &str, url: &str, headers: &[(&str, &str)], body: Option<Vec<u8>>) -> Result<Reply> {
+pub fn send(method: &str, url: &str, headers: &[(&str, &str)], body: Option<Vec<u8>>) -> Result<Reply> {
     let mut request = http::Request::builder().method(method).uri(url);
     for (name, value) in headers {
         request = request.header(*name, *value);
@@ -611,7 +629,7 @@ pub struct Client {
     pub issuer: String,
     /// The name this login is stored under.
     pub key: String,
-    /// Which login of this account it is, see `store::round`.
+    /// Which login of this account it is, so that one that has ended is not stored again.
     round: u64,
     tokens: Mutex<Tokens>,
 }
@@ -650,7 +668,7 @@ impl Client {
             ],
         )?;
         *tokens = fresh;
-        if let Err(error) = store::renew_tokens(&self.key, self.round, &tokens) {
+        if let Err(error) = keep(&self.key, self.round, &tokens) {
             eprintln!("amboso: could not store the renewed login: {error:#}");
         }
         Ok(tokens.access.clone())
@@ -1128,6 +1146,36 @@ impl Client {
             .map(drop)
     }
 
+    /// The answer has the title as the server kept it.
+    pub fn rename(&self, repo: &str, number: u64, title: &str) -> Result<Issue> {
+        let title = clean_title(title)?;
+        let path = format!("/repos/{repo}/issues/{number}");
+        Ok(serde_json::from_slice(&self.call("PATCH", &path, Some(&json!({ "title": title })))?)?)
+    }
+
+    /// Takes the mark for unfinished work out of the title. That is all a draft is on Forgejo.
+    pub fn remove_wip(&self, repo: &str, number: u64) -> Result<Issue> {
+        // Somebody may have renamed it since the page was loaded.
+        let issue: Issue = self.get(&format!("/repos/{repo}/issues/{number}"))?;
+        let draft = |issue: &Issue| issue.pull_request.as_ref().is_some_and(|pull| pull.draft);
+        if !draft(&issue) {
+            return Ok(issue);
+        }
+        let title = without_wip(&issue.title).context(t(
+            "Im Titel steht außer WIP nichts, oder der Server nutzt ein anderes Zeichen dafür. Benenne ihn um.",
+            "The title is nothing but WIP, or the server uses another mark for it. Rename it instead.",
+        ))?;
+        let issue = self.rename(repo, number, &title)?;
+        anyhow::ensure!(
+            !draft(&issue),
+            t(
+                "Für den Server ist das immer noch ein Entwurf. Benenne ihn um.",
+                "The server still sees a draft. Rename it instead.",
+            )
+        );
+        Ok(issue)
+    }
+
     /// Links may carry the server's own idea of its address. Bring them to the one we use.
     pub fn localize(&self, url: &str) -> String {
         match url.strip_prefix(&self.issuer) {
@@ -1168,7 +1216,7 @@ impl Client {
     }
 
     /// Loads something a comment shows. Only our own server gets the token.
-    fn fetch(&self, url: &str, headers: &[(&str, &str)]) -> Result<Reply> {
+    pub fn fetch(&self, url: &str, headers: &[(&str, &str)]) -> Result<Reply> {
         let token;
         let mut headers = headers.to_vec();
         if self.own_path(url).is_some() {
@@ -1222,7 +1270,7 @@ fn content_range(value: &str) -> Option<(u64, u64)> {
 }
 
 /// Runs `work` for every item, a few at a time, and keeps the order.
-fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..items.len().min(8))
@@ -1241,6 +1289,36 @@ fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) ->
     });
     done.sort_by_key(|(index, _)| *index);
     done.into_iter().map(|(_, result)| result).collect()
+}
+
+/// How many bytes of a title Forgejo keeps. It cuts off the rest without a word.
+pub const TITLE_LIMIT: usize = 255;
+
+/// One line without space around it, or why it cannot be a title.
+pub fn clean_title(title: &str) -> Result<String> {
+    let title = title.split(['\r', '\n']).map(str::trim).filter(|part| !part.is_empty());
+    let title = title.collect::<Vec<_>>().join(" ");
+    // The server would keep the old one and say that all went well.
+    anyhow::ensure!(!title.is_empty(), t("Der Titel darf nicht leer sein.", "The title cannot be empty."));
+    anyhow::ensure!(title.len() <= TITLE_LIMIT, t("Der Titel ist zu lang.", "The title is too long."));
+    Ok(title)
+}
+
+/// The title of a draft without the marks that make it one. `None` if it has none that is known,
+/// or nothing else. `WIP:` and `[WIP]` are Forgejo's own, a server can be set up to use others.
+fn without_wip(title: &str) -> Option<String> {
+    let strip = |marks: &[&str]| {
+        let mut rest = title.trim();
+        while let Some(next) = marks.iter().find_map(|mark| {
+            let start = rest.get(..mark.len())?;
+            start.eq_ignore_ascii_case(mark).then(|| rest[mark.len()..].trim_start())
+        }) {
+            rest = next;
+        }
+        (rest != title.trim()).then_some(rest)
+    };
+    let rest = strip(&["WIP:", "[WIP]"]).or_else(|| strip(&["Draft:", "[Draft]", "(Draft)", "WIP"]))?;
+    (!rest.is_empty()).then(|| rest.to_owned())
 }
 
 /// Comments and reviews count as words. A push does not answer a question.
@@ -1298,95 +1376,9 @@ pub struct LineRef {
     pub old: u32,
 }
 
-/// Loads avatars, pictures and previews of videos in comments for GPUI. The token goes to our server only.
-pub struct ImageHttp(pub Mutex<Option<Arc<Client>>>);
-
-impl HttpClient for ImageHttp {
-    fn user_agent(&self) -> Option<&http_client::http::HeaderValue> {
-        None
-    }
-
-    fn proxy(&self) -> Option<&http_client::Url> {
-        None
-    }
-
-    fn send(
-        &self,
-        request: http_client::http::Request<AsyncBody>,
-    ) -> futures::future::BoxFuture<'static, anyhow::Result<http_client::Response<AsyncBody>>> {
-        let client = self.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let url = request.uri().to_string();
-        let (sender, receiver) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
-            let reply = match client {
-                Some(client) => match markdown::poster_source(&url).map(str::to_owned) {
-                    Some(video) => {
-                        let fetch = Arc::new(move |start, length| client.fetch_part(&video, start, length));
-                        let body = crate::video::poster(fetch);
-                        Ok(Reply { status: 200, headers: http::HeaderMap::new(), body })
-                    }
-                    None => client.fetch(&url, &[]),
-                },
-                None => self::send("GET", &url, &[], None),
-            };
-            let _ = sender.send(reply);
-        });
-        Box::pin(async move {
-            let reply = receiver.await??;
-            let mut response = http_client::Response::builder().status(reply.status);
-            if let Some(kind) = reply.headers.get("content-type") {
-                response = response.header("content-type", kind.as_bytes());
-            }
-            Ok(response.body(AsyncBody::from(reply.body))?)
-        })
-    }
-}
-
-/// Answers every request of a test with what `answer` makes of its first line and its body.
-#[cfg(test)]
-pub fn serve(answer: impl Fn(&str, &[u8]) -> String + Send + Sync + 'static) -> String {
-    use std::io::{BufRead, BufReader, Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let answer = std::sync::Arc::new(answer);
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let (mut stream, answer) = (stream.unwrap(), answer.clone());
-            std::thread::spawn(move || {
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut head = String::new();
-                while !head.ends_with("\r\n\r\n") {
-                    if reader.read_line(&mut head).unwrap_or(0) == 0 {
-                        return;
-                    }
-                }
-                let size = head.lines().find_map(|line| {
-                    line.to_lowercase().strip_prefix("content-length: ").and_then(|size| size.parse().ok())
-                });
-                let mut body = vec![0; size.unwrap_or(0)];
-                reader.read_exact(&mut body).unwrap();
-                let text = answer(head.lines().next().unwrap(), &body);
-                // No answer stands for a server that fails.
-                let status = if text.is_empty() { 500 } else { 200 };
-                let size = text.len();
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status} X\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n{text}"
-                );
-            });
-        }
-    });
-    base
-}
-
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
-
     use super::{Client, Event, Kind, Notification, Tokens, read_talk, side_by_side};
-    use crate::store;
 
     fn event(id: i64, kind: &str, user: &str, body: &str) -> Event {
         serde_json::from_value(serde_json::json!({
@@ -1394,6 +1386,37 @@ mod tests {
             "created_at": format!("2026-12-27T20:{:02}:00Z", id),
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn titles() {
+        use super::{TITLE_LIMIT, clean_title, without_wip};
+        for (title, rest) in [
+            ("WIP: One", Some("One")),
+            ("wip:One", Some("One")),
+            ("[Wip]One", Some("One")),
+            ("  WIP:   One ", Some("One")),
+            ("WIP: [WIP] wip: One", Some("One")),
+            ("WIP: WIPE the disk: [WIP]", Some("WIPE the disk: [WIP]")),
+            // Only the marks that made it a draft go.
+            ("WIP: Draft: One", Some("Draft: One")),
+            ("[Draft] Ä", Some("Ä")),
+            ("draft: One", Some("One")),
+            ("WIP One", Some("One")),
+            ("WIP: ", None),
+            ("[WIP]WIP:", None),
+            ("One WIP:", None),
+            ("🚧 One", None),
+            ("Ää", None),
+            ("", None),
+        ] {
+            assert_eq!(without_wip(title).as_deref(), rest, "{title}");
+        }
+        assert_eq!(clean_title(" a \r\n\n b\n").unwrap(), "a b");
+        assert!(clean_title(" \n ").is_err());
+        assert!(clean_title(&"x".repeat(TITLE_LIMIT)).is_ok());
+        // It counts bytes, not letters.
+        assert!(clean_title(&"ä".repeat(TITLE_LIMIT / 2 + 1)).is_err());
     }
 
     #[test]
@@ -1515,7 +1538,7 @@ mod tests {
             }
         });
         let id = client.comment("o/r", 7, "hello").unwrap();
-        let markdown = client.upload_image("o/r", id, std::path::Path::new("assets/app.png")).unwrap();
+        let markdown = client.upload_image("o/r", id, std::path::Path::new("../../assets/app.png")).unwrap();
         client.edit_comment("o/r", id, &markdown).unwrap();
         assert!(client.reactions("o/r", 7, 0, None).unwrap().is_empty());
         let added = client.reactions("o/r", 7, id, Some(("heart", false))).unwrap();
@@ -1567,94 +1590,5 @@ mod tests {
             "url":"https://x/api/v1/repos/o/r/git/commits/abc","latest_comment_url":"","state":null}}"#;
         let notification: Notification = serde_json::from_str(json).unwrap();
         assert!(notification.target().is_none());
-    }
-
-    /// Hands out logins and remembers how often each refresh token was spent.
-    fn login_server(wait: Duration) -> (String, Arc<Mutex<HashMap<String, usize>>>) {
-        let spent: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
-        let seen = spent.clone();
-        let base = super::serve(move |_, body| {
-            let body = String::from_utf8_lossy(body);
-            let Some((_, token)) = body.split_once("refresh_token=") else {
-                return r#"{"login":"me"}"#.into();
-            };
-            *seen.lock().unwrap().entry(token.to_owned()).or_default() += 1;
-            std::thread::sleep(wait);
-            format!(r#"{{"access_token":"a-{token}+","refresh_token":"{token}x","expires_in":3600}}"#)
-        });
-        (base, spent)
-    }
-
-    fn expired(refresh: &str) -> Tokens {
-        Tokens { access: "old".into(), refresh: refresh.into(), expires: Some(chrono::DateTime::UNIX_EPOCH) }
-    }
-
-    fn signed_in(base: &str, key: &str, refresh: &str) -> Arc<Client> {
-        let round = store::save_tokens(key, &expired(refresh)).unwrap();
-        Arc::new(Client::new(base.into(), base.into(), expired(refresh)).with_key(key.into(), round))
-    }
-
-    #[test]
-    fn many_requests_spend_a_refresh_token_once() {
-        let (base, spent) = login_server(Duration::from_millis(30));
-        let client = signed_in(&base, "once", "once");
-        std::thread::scope(|scope| {
-            for _ in 0..16 {
-                scope.spawn(|| client.me().unwrap());
-            }
-        });
-        assert_eq!(*spent.lock().unwrap(), HashMap::from([("once".to_owned(), 1)]));
-        assert_eq!(store::load_tokens("once").unwrap().refresh, "oncex");
-    }
-
-    /// A request still renews the login while somebody signs out.
-    #[test]
-    fn a_login_does_not_come_back_after_signing_out() {
-        let (base, spent) = login_server(Duration::from_millis(300));
-        let client = signed_in(&base, "out", "out");
-        let busy = std::thread::spawn(move || client.me().map(drop));
-        while !spent.lock().unwrap().contains_key("out") {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        store::delete_tokens("out");
-        busy.join().unwrap().unwrap();
-        let left = store::load_tokens("out").map(|tokens| tokens.refresh);
-        assert_eq!(left, None, "the login is on the disk again");
-
-        // Signed in again meanwhile: the new login is the one that stays.
-        let client = signed_in(&base, "again", "again");
-        let busy = std::thread::spawn(move || client.me().map(drop));
-        while !spent.lock().unwrap().contains_key("again") {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let newer = signed_in(&base, "again", "newer");
-        busy.join().unwrap().unwrap();
-        assert_eq!(store::load_tokens("again").unwrap().refresh, "newer");
-        newer.me().unwrap();
-        assert_eq!(store::load_tokens("again").unwrap().refresh, "newerx");
-    }
-
-    /// Without a keyring all logins are in one file.
-    #[test]
-    fn logins_renewed_at_the_same_time_all_stay() {
-        let (base, _) = login_server(Duration::ZERO);
-        for round in 0..20 {
-            let names: Vec<String> = (0..6).map(|n| format!("user{n}r{round}")).collect();
-            let clients: Vec<_> = names.iter().map(|name| signed_in(&base, name, name)).collect();
-            let start = std::sync::Barrier::new(clients.len());
-            std::thread::scope(|scope| {
-                for client in &clients {
-                    scope.spawn(|| {
-                        start.wait();
-                        client.me().unwrap();
-                    });
-                }
-            });
-            for name in &names {
-                let kept = store::load_tokens(name).map(|tokens| tokens.refresh);
-                assert_eq!(kept, Some(format!("{name}x")), "round {round}");
-                store::delete_tokens(name);
-            }
-        }
     }
 }

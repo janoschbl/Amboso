@@ -22,12 +22,7 @@ use crate::i18n::t;
 const PIECE: u64 = 2 * 1024 * 1024;
 const PIECES: usize = 8;
 
-/// Some bytes of a file. A server that cannot send parts sends everything from the start.
-pub struct Part {
-    pub start: u64,
-    pub total: u64,
-    pub bytes: Vec<u8>,
-}
+pub use crate::api::Part;
 
 /// Gets the bytes from the first number on, about as many as the second.
 pub type Fetch = Arc<dyn Fn(u64, u64) -> Result<Part> + Send + Sync>;

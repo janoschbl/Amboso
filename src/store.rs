@@ -416,3 +416,103 @@ mod tests {
         assert!(!account("https://a", None).owns("https://b/o/r"));
     }
 }
+
+#[cfg(test)]
+mod login_tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use crate::api::{self, Client, Tokens};
+    use crate::store;
+
+    /// Hands out logins and remembers how often each refresh token was spent.
+    fn login_server(wait: Duration) -> (String, Arc<Mutex<HashMap<String, usize>>>) {
+        let spent: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
+        let seen = spent.clone();
+        let base = crate::fake::serve(move |_, body| {
+            let body = String::from_utf8_lossy(body);
+            let Some((_, token)) = body.split_once("refresh_token=") else {
+                return r#"{"login":"me"}"#.into();
+            };
+            *seen.lock().unwrap().entry(token.to_owned()).or_default() += 1;
+            std::thread::sleep(wait);
+            format!(r#"{{"access_token":"a-{token}+","refresh_token":"{token}x","expires_in":3600}}"#)
+        });
+        (base, spent)
+    }
+
+    fn expired(refresh: &str) -> Tokens {
+        Tokens { access: "old".into(), refresh: refresh.into(), expires: Some(chrono::DateTime::UNIX_EPOCH) }
+    }
+
+    fn signed_in(base: &str, key: &str, refresh: &str) -> Arc<Client> {
+        api::keep_tokens_with(store::renew_tokens);
+        let round = store::save_tokens(key, &expired(refresh)).unwrap();
+        Arc::new(Client::new(base.into(), base.into(), expired(refresh)).with_key(key.into(), round))
+    }
+
+    #[test]
+    fn many_requests_spend_a_refresh_token_once() {
+        let (base, spent) = login_server(Duration::from_millis(30));
+        let client = signed_in(&base, "once", "once");
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| client.me().unwrap());
+            }
+        });
+        assert_eq!(*spent.lock().unwrap(), HashMap::from([("once".to_owned(), 1)]));
+        assert_eq!(store::load_tokens("once").unwrap().refresh, "oncex");
+    }
+
+    /// A request still renews the login while somebody signs out.
+    #[test]
+    fn a_login_does_not_come_back_after_signing_out() {
+        let (base, spent) = login_server(Duration::from_millis(300));
+        let client = signed_in(&base, "out", "out");
+        let busy = std::thread::spawn(move || client.me().map(drop));
+        while !spent.lock().unwrap().contains_key("out") {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        store::delete_tokens("out");
+        busy.join().unwrap().unwrap();
+        let left = store::load_tokens("out").map(|tokens| tokens.refresh);
+        assert_eq!(left, None, "the login is on the disk again");
+
+        // Signed in again meanwhile: the new login is the one that stays.
+        let client = signed_in(&base, "again", "again");
+        let busy = std::thread::spawn(move || client.me().map(drop));
+        while !spent.lock().unwrap().contains_key("again") {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let newer = signed_in(&base, "again", "newer");
+        busy.join().unwrap().unwrap();
+        assert_eq!(store::load_tokens("again").unwrap().refresh, "newer");
+        newer.me().unwrap();
+        assert_eq!(store::load_tokens("again").unwrap().refresh, "newerx");
+    }
+
+    /// Without a keyring all logins are in one file.
+    #[test]
+    fn logins_renewed_at_the_same_time_all_stay() {
+        let (base, _) = login_server(Duration::ZERO);
+        for round in 0..20 {
+            let names: Vec<String> = (0..6).map(|n| format!("user{n}r{round}")).collect();
+            let clients: Vec<_> = names.iter().map(|name| signed_in(&base, name, name)).collect();
+            let start = std::sync::Barrier::new(clients.len());
+            std::thread::scope(|scope| {
+                for client in &clients {
+                    scope.spawn(|| {
+                        start.wait();
+                        client.me().unwrap();
+                    });
+                }
+            });
+            for name in &names {
+                let kept = store::load_tokens(name).map(|tokens| tokens.refresh);
+                assert_eq!(kept, Some(format!("{name}x")), "round {round}");
+                store::delete_tokens(name);
+            }
+        }
+    }
+}

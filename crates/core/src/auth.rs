@@ -5,7 +5,6 @@
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -91,8 +90,18 @@ fn random_token() -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-/// Opens the browser and blocks until the user is back, `cancel` is set, or ten minutes pass.
-pub fn sign_in(server: &Server, cancel: &Arc<AtomicBool>) -> Result<Tokens> {
+/// A sign-in that waits for the browser to come back.
+pub struct Attempt {
+    /// The page to open in the browser.
+    pub url: String,
+    base: String,
+    listener: TcpListener,
+    redirect: String,
+    verifier: String,
+    state: String,
+}
+
+pub fn begin(server: &Server) -> Result<Attempt> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let redirect = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
@@ -109,49 +118,55 @@ pub fn sign_in(server: &Server, cancel: &Arc<AtomicBool>) -> Result<Tokens> {
             ("state", &state),
         ],
     )?;
-    open::that_detached(url.as_str())
-        .context(t("Der Browser ließ sich nicht öffnen.", "Could not open the browser."))?;
+    Ok(Attempt { url: url.into(), base: server.base.clone(), listener, redirect, verifier, state })
+}
 
-    let started = Instant::now();
-    let code = loop {
-        if cancel.load(Ordering::Relaxed) {
-            bail!(t("Anmeldung abgebrochen.", "Sign-in cancelled."));
-        }
-        if started.elapsed() > TIMEOUT {
-            bail!(t("Die Anmeldung hat zu lange gedauert.", "Sign-in took too long."));
-        }
-        match listener.accept() {
-            Ok((stream, _)) => {
-                if let Some(result) = answer(stream, &state) {
-                    break result?;
+impl Attempt {
+    /// Blocks until the user is back, `cancel` is set, or ten minutes pass. The page at the end
+    /// leads to `back`, for apps that a link can bring to the front.
+    pub fn wait(self, cancel: &AtomicBool, back: Option<&str>) -> Result<Tokens> {
+        let started = Instant::now();
+        let code = loop {
+            if cancel.load(Ordering::Relaxed) {
+                bail!(t("Anmeldung abgebrochen.", "Sign-in cancelled."));
+            }
+            if started.elapsed() > TIMEOUT {
+                bail!(t("Die Anmeldung hat zu lange gedauert.", "Sign-in took too long."));
+            }
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    if let Some(result) = answer(stream, &self.state, back) {
+                        break result?;
+                    }
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                Err(error) => return Err(error.into()),
             }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(80));
-            }
-            Err(error) => return Err(error.into()),
-        }
-    };
-    api::token_request(
-        &server.base,
-        &[
-            ("client_id", CLIENT_ID),
-            ("grant_type", "authorization_code"),
-            ("code", &code),
-            ("code_verifier", &verifier),
-            ("redirect_uri", &redirect),
-        ],
-    )
+        };
+        api::token_request(
+            &self.base,
+            &[
+                ("client_id", CLIENT_ID),
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("code_verifier", &self.verifier),
+                ("redirect_uri", &self.redirect),
+            ],
+        )
+    }
 }
 
 /// `None` for requests that are not the redirect, such as a favicon or another local program.
-fn answer(stream: TcpStream, state: &str) -> Option<Result<String>> {
+fn answer(stream: TcpStream, state: &str, back: Option<&str>) -> Option<Result<String>> {
     stream.set_nonblocking(false).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
     let mut line = String::new();
     BufReader::new(stream.try_clone().ok()?.take(16 * 1024)).read_line(&mut line).ok()?;
     let result = parse_redirect(&line, state);
     let (status, text) = match &result {
+        Some(Ok(_)) if back.is_some() => ("200 OK", t("Du bist angemeldet.", "You are signed in.")),
         Some(Ok(_)) => (
             "200 OK",
             t(
@@ -162,10 +177,19 @@ fn answer(stream: TcpStream, state: &str) -> Option<Result<String>> {
         Some(Err(_)) => ("400 Bad Request", t("Die Anmeldung wurde abgelehnt.", "Sign-in was declined.")),
         None => ("404 Not Found", ""),
     };
+    // Browsers may want a tap before they leave for an app, so there is a link as well.
+    let back = back.map_or(String::new(), |link| {
+        format!(
+            "<meta http-equiv=refresh content=\"0;url={link}\"><a class=back href=\"{link}\">{}</a>",
+            t("Zurück zu Amboso", "Back to Amboso")
+        )
+    });
     let body = format!(
         "<!doctype html><meta charset=utf-8><title>Amboso</title><style>body{{background:#0f0f10;\
-         color:#f4f4f5;font:18px/1.5 system-ui,sans-serif;display:grid;place-items:center;\
-         height:100vh;margin:0}}p{{max-width:28em;padding:24px}}</style><p>{text}</p>"
+         color:#f4f4f5;font:18px/1.5 system-ui,sans-serif;display:grid;place-content:center;\
+         height:100vh;margin:0}}p{{max-width:28em;padding:24px;margin:0}}.back{{margin:0 24px;padding:14px 28px;\
+         border-radius:14px;background:#e08a5c;color:#0f0f10;font-weight:600;text-align:center;\
+         text-decoration:none}}</style><meta name=viewport content=\"width=device-width\"><p>{text}</p>{back}"
     );
     let mut stream = stream;
     let _ = write!(
