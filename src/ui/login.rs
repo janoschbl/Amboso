@@ -176,8 +176,8 @@ fn connect(
         .iter()
         .find(|account| account.is(&server.base, &user.login))
         .map_or_else(|| store::account_key(&server.base, &user.login), |account| account.key.clone());
-    store::save_tokens(&key, &tokens)?;
-    Ok((Arc::new(client.with_key(key)), user))
+    let round = store::save_tokens(&key, &tokens)?;
+    Ok((Arc::new(client.with_key(key, round)), user))
 }
 
 impl LoginView {
@@ -194,7 +194,8 @@ impl LoginView {
         v_flex()
             .gap(px(6.))
             .child(meta(t("Schon angemeldet", "Already signed in")))
-            .child(v_flex().id("accounts").max_h(px(180.)).overflow_y_scroll().children(rows))
+            // Out by the padding of a row, so the pictures are below the text and only the hover goes past it.
+            .child(v_flex().id("accounts").mx(px(-10.)).max_h(px(180.)).overflow_y_scroll().children(rows))
     }
 }
 

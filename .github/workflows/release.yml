@@ -1,0 +1,49 @@
+# Builds the Linux program where the system is old enough for the result to run almost everywhere.
+# A tag like v0.1.0 puts it into the release of that name. The Android app is built and signed by
+# hand with `scripts/package-android.sh`, because its key is not on GitHub.
+name: Linux release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/release.yml", "scripts/package-linux.sh"]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: debian:12
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates clang cmake curl git \
+            libfontconfig-dev libssl-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev pkg-config
+      - uses: actions/checkout@v4
+      - run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: scripts/package-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/amboso-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  attach:
+    if: github.ref_type == 'tag'
+    needs: linux
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux
+      - run: gh release upload "$GITHUB_REF_NAME" amboso-linux-x86_64.tar.gz --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

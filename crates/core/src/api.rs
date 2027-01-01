@@ -28,8 +28,8 @@ pub struct Tokens {
     pub expires: Option<DateTime<Utc>>,
 }
 
-/// Stores a renewed login. Refresh tokens work once, so losing one ends the session.
-type Keep = fn(&str, &Tokens) -> Result<()>;
+/// Stores a renewed login: its name, which login of this account it is, and the tokens. Refresh tokens work once, so losing one ends the session.
+type Keep = fn(&str, u64, &Tokens) -> Result<()>;
 static KEEP: OnceLock<Keep> = OnceLock::new();
 
 /// Every app has its own safe place for logins and names it once at the start.
@@ -37,8 +37,8 @@ pub fn keep_tokens_with(save: Keep) {
     let _ = KEEP.set(save);
 }
 
-fn keep(key: &str, tokens: &Tokens) -> Result<()> {
-    KEEP.get().map_or(Ok(()), |save| save(key, tokens))
+fn keep(key: &str, round: u64, tokens: &Tokens) -> Result<()> {
+    KEEP.get().map_or(Ok(()), |save| save(key, round, tokens))
 }
 
 /// Some bytes of a file. A server that cannot send parts sends everything from the start.
@@ -458,7 +458,8 @@ pub struct ReviewComment {
     pub path: String,
     #[serde(default)]
     pub diff_hunk: String,
-    /// Line in the new file, 0 when the comment is on a removed line.
+    /// Line in the commit that wrote it, 0 when the comment is on a removed line. Later commits may
+    /// have moved it, and only `diff_hunk` says what it is about.
     #[serde(default, deserialize_with = "null")]
     pub position: u32,
     #[serde(default, deserialize_with = "null")]
@@ -628,16 +629,18 @@ pub struct Client {
     pub issuer: String,
     /// The name this login is stored under.
     pub key: String,
+    /// Which login of this account it is, so that one that has ended is not stored again.
+    round: u64,
     tokens: Mutex<Tokens>,
 }
 
 impl Client {
     pub fn new(base: String, issuer: String, tokens: Tokens) -> Self {
-        Self { key: base.clone(), base, issuer, tokens: Mutex::new(tokens) }
+        Self { key: base.clone(), base, issuer, round: 0, tokens: Mutex::new(tokens) }
     }
 
-    pub fn with_key(self, key: String) -> Self {
-        Self { key, ..self }
+    pub fn with_key(self, key: String, round: u64) -> Self {
+        Self { key, round, ..self }
     }
 
     fn lock(&self) -> MutexGuard<'_, Tokens> {
@@ -665,7 +668,7 @@ impl Client {
             ],
         )?;
         *tokens = fresh;
-        if let Err(error) = keep(&self.key, &tokens) {
+        if let Err(error) = keep(&self.key, self.round, &tokens) {
             eprintln!("amboso: could not store the renewed login: {error:#}");
         }
         Ok(tokens.access.clone())
@@ -994,9 +997,30 @@ impl Client {
         self.get_all(&format!("/repos/{repo}/pulls/{number}/commits?files=false&verification=false"))
     }
 
-    pub fn diff(&self, repo: &str, number: u64) -> Result<String> {
-        let bytes = self.call("GET", &format!("/repos/{repo}/pulls/{number}.diff"), None)?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    /// The commit that the changes lead to, and the changes. Its lines are what comments are about.
+    /// It is empty if the server does not tell, as it does when the target branch is gone.
+    pub fn diff(&self, repo: &str, number: u64) -> Result<(String, String)> {
+        #[derive(Deserialize)]
+        struct Newest {
+            sha: String,
+        }
+        // Not the head of the pull request: after a push that one is ahead of the diff for a moment.
+        let head = || {
+            let path = format!("/repos/{repo}/pulls/{number}/commits?limit=1&files=false&verification=false");
+            let commits: Option<Vec<Newest>> = self.get(&path).unwrap_or_default();
+            commits.unwrap_or_default().into_iter().next().map(|commit| commit.sha).unwrap_or_default()
+        };
+        let mut before = head();
+        for _ in 0..5 {
+            let bytes = self.call("GET", &format!("/repos/{repo}/pulls/{number}.diff"), None)?;
+            let after = head();
+            if before == after {
+                return Ok((after, String::from_utf8_lossy(&bytes).into_owned()));
+            }
+            // Something was pushed in between, so nobody knows which one this diff is of.
+            before = after;
+        }
+        bail!(t("Hier wird gerade ständig gepusht.", "Somebody keeps pushing here right now."))
     }
 
     /// Returns the id of the new comment.
@@ -1077,13 +1101,15 @@ impl Client {
         ))
     }
 
-    /// `event` is `APPROVED`, `REQUEST_CHANGES` or `COMMENT`.
+    /// `event` is `APPROVED`, `REQUEST_CHANGES` or `COMMENT`. `commit` is the one that was looked at:
+    /// without it the server takes the newest, which may have other lines and code nobody has seen.
     pub fn review(
         &self,
         repo: &str,
         number: u64,
         event: &str,
         body: &str,
+        commit: &str,
         line: Option<&LineRef>,
     ) -> Result<()> {
         let comments: Vec<Value> = line
@@ -1099,7 +1125,7 @@ impl Client {
         self.call(
             "POST",
             &format!("/repos/{repo}/pulls/{number}/reviews"),
-            Some(&json!({ "event": event, "body": body, "comments": comments })),
+            Some(&json!({ "event": event, "body": body, "commit_id": commit, "comments": comments })),
         )
         .map(drop)
     }

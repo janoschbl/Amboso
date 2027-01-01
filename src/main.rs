@@ -4,6 +4,8 @@ extern crate gpui_kit as gpui;
 
 mod assets;
 mod diff;
+#[cfg(test)]
+mod fake;
 mod history;
 mod images;
 mod instance;
@@ -40,7 +42,7 @@ macro_rules! route {
 }
 
 fn main() {
-    api::keep_tokens_with(store::save_tokens);
+    api::keep_tokens_with(store::renew_tokens);
     let errand = instance::Errand::from_args(std::env::args().skip(1));
     let (errands, inbox) = futures::channel::mpsc::unbounded();
     let own = errands.clone();

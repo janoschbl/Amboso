@@ -87,21 +87,28 @@ fn socket_path() -> PathBuf {
 /// the app from now on, and later errands arrive in `inbox`.
 #[cfg(unix)]
 pub fn claim(errand: &Errand, inbox: impl Fn(Errand) + Send + 'static) -> bool {
+    claim_at(&socket_path(), errand, inbox)
+}
+
+#[cfg(unix)]
+fn claim_at(path: &std::path::Path, errand: &Errand, inbox: impl Fn(Errand) + Send + 'static) -> bool {
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     use std::os::unix::net::{UnixListener, UnixStream};
 
-    let path = socket_path();
-    if let Ok(mut running) = UnixStream::connect(&path)
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    // One start after the other: two at once would both find nobody, and then both stay.
+    let gate = std::fs::File::create(path.with_extension("lock"));
+    let _gate = gate.and_then(|gate| gate.lock().map(|()| gate));
+    if let Ok(mut running) = UnixStream::connect(path)
         && running.write_all(errand.line().as_bytes()).is_ok()
     {
         return false;
     }
     // Nobody answers, so what is left there belongs to an app that is gone.
-    let _ = std::fs::remove_file(&path);
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    match UnixListener::bind(&path) {
+    let _ = std::fs::remove_file(path);
+    match UnixListener::bind(path) {
         Ok(listener) => {
             std::thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
@@ -147,5 +154,42 @@ mod tests {
         // From a program that was started before an update.
         let old = Errand { link: "https://x.org/o/r".into(), notification: 3, ..Errand::default() };
         assert_eq!(Errand::parse("3 https://x.org/o/r\n"), Some(old));
+    }
+
+    /// Started several times at once, such as by a double click: exactly one stays, and it gets what
+    /// the others were asked to do.
+    #[test]
+    #[cfg(unix)]
+    fn of_many_starts_one_stays() {
+        use std::sync::{Barrier, atomic::AtomicUsize, atomic::Ordering};
+        let dir = std::env::temp_dir().join(format!("amboso-claim-{}", std::process::id()));
+        for round in 0..50 {
+            let path = dir.join(format!("{round}.sock"));
+            if round % 2 == 0 {
+                // What an app that has crashed leaves behind: nobody answers there. A socket that was
+                // just closed would do, but a program that another test starts can hold it open.
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(&path, "").unwrap();
+            }
+            let (start, stayed) = (Barrier::new(4), AtomicUsize::new(0));
+            let (sender, inbox) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                for number in 0..4 {
+                    let (sender, path, start, stayed) = (sender.clone(), &path, &start, &stayed);
+                    scope.spawn(move || {
+                        let errand = Errand { notification: number + 1, ..Errand::default() };
+                        start.wait();
+                        if super::claim_at(path, &errand, move |errand| drop(sender.send(errand))) {
+                            stayed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                }
+            });
+            assert_eq!(stayed.into_inner(), 1, "apps that run after start {round}");
+            for _ in 0..3 {
+                inbox.recv_timeout(std::time::Duration::from_secs(5)).expect("an errand was lost");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

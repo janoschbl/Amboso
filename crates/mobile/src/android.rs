@@ -16,7 +16,7 @@ fn read(env: &mut JNIEnv, text: &JString) -> String {
 }
 
 /// Hands a renewed login to the app, which encrypts it with a key of the phone.
-fn keep(key: &str, tokens: &Tokens) -> Result<()> {
+fn keep(key: &str, _round: u64, tokens: &Tokens) -> Result<()> {
     let (vm, class) = APP.get().context("not started")?;
     let mut env = vm.attach_current_thread()?;
     let (key, tokens) = (env.new_string(key)?, env.new_string(serde_json::to_string(tokens)?)?);

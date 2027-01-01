@@ -15,6 +15,7 @@ pub struct Line<S> {
     /// 0 when the line does not exist on that side.
     pub old: u32,
     pub new: u32,
+    /// As it is in the file, until `shorten` makes it fit for the screen.
     pub text: String,
     pub styles: Vec<(Range<usize>, S)>,
 }
@@ -97,11 +98,8 @@ fn span(text: &str) -> Option<(u32, u32)> {
 }
 
 /// Both paths of `diff --git a/x b/x`. Only needed when no other header names them, and then
-/// (mode change, empty file) both are the same.
+/// (mode change, empty file) both are the same, and so each is one half, quoted or not.
 fn header_paths(rest: &str) -> String {
-    if let Some(quoted) = rest.strip_prefix('"') {
-        return quoted.find("\" ").and_then(|end| side(&rest[..end + 2])).unwrap_or_default();
-    }
     let half = rest.len().saturating_sub(1) / 2;
     rest.get(..half).and_then(side).unwrap_or_default()
 }
@@ -127,7 +125,7 @@ pub fn parse<S>(diff: &str) -> Vec<File<S>> {
                 change,
                 old: if change == Change::Added { 0 } else { old },
                 new: if change == Change::Removed { 0 } else { new },
-                text: text.trim_end_matches('\r').replace('\t', "    "),
+                text: text.to_owned(),
                 styles: Vec::new(),
             };
             hunk.lines.push(line);
@@ -231,9 +229,11 @@ pub fn language(path: &str) -> &str {
 
 const LONGEST_LINE: usize = 2000;
 
-/// Minified code has lines of a megabyte, which no window can lay out in time.
+/// Makes lines fit for the screen: no tabs, no line ends of Windows, and not the megabyte that a line
+/// of minified code can have. Compare code before calling this, as it makes different lines equal.
 pub fn shorten<S>(files: &mut [File<S>]) {
     for line in files.iter_mut().flat_map(|file| &mut file.hunks).flat_map(|hunk| &mut hunk.lines) {
+        line.text = line.text.trim_end_matches('\r').replace('\t', "    ");
         if line.text.len() > LONGEST_LINE {
             let cut = (0..=LONGEST_LINE).rev().find(|at| line.text.is_char_boundary(*at)).unwrap_or(0);
             line.text = format!("{}…", &line.text[..cut]);

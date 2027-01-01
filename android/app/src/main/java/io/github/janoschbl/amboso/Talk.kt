@@ -737,9 +737,14 @@ private fun RenameSheet(model: Model, state: TalkState, talk: Conversation, clos
 @Composable
 private fun ReviewSheet(model: Model, state: TalkState, talk: Conversation, close: () -> Unit) {
     var text by rememberSaveable { mutableStateOf("") }
+    // What was looked at, even if more was pushed since.
+    val seen = remember { state.files.value?.firstOrNull()?.head?.ifEmpty { null } ?: talk.sha }
     fun send(event: String) {
         state.change(model, true) {
-            Core.tell("review", "repo" to state.repo, "number" to state.number, "event" to event, "body" to text.trim())
+            Core.tell(
+                "review", "repo" to state.repo, "number" to state.number, "event" to event, "body" to text.trim(),
+                "commit" to seen,
+            )
         }
         close()
     }
@@ -832,6 +837,8 @@ private fun MessageSheet(model: Model, state: TalkState, talk: Conversation, ent
 @Composable
 private fun LineSheet(model: Model, state: TalkState, path: String, line: Line, close: () -> Unit) {
     var text by rememberSaveable { mutableStateOf("") }
+    // The line has this number in the changes on screen, and maybe another one after a push.
+    val head = remember { state.files.value?.firstOrNull { it.path == path }?.head.orEmpty() }
     SheetTitle(t("Zeile kommentieren", "Comment on line"))
     Text(path, Modifier.padding(bottom = 8.dp), color = p.muted, fontFamily = mono, fontSize = 12.sp)
     Box(Modifier.clip(RoundedCornerShape(8.dp)).background(p.background).padding(vertical = 6.dp)) { CodeRow(line, true, null) }
@@ -844,7 +851,7 @@ private fun LineSheet(model: Model, state: TalkState, path: String, line: Line, 
             // The server wants the line on one side only.
             Core.tell(
                 "review", "repo" to state.repo, "number" to state.number, "event" to "COMMENT", "body" to text.trim(),
-                "path" to path, "new" to line.n, "old" to if (line.n > 0) 0 else line.o,
+                "commit" to head, "path" to path, "new" to line.n, "old" to if (line.n > 0) 0 else line.o,
             )
         }
     }

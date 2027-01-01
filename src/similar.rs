@@ -133,13 +133,20 @@ fn text(lines: &[Line]) -> Option<Print> {
     if letters.take(6).count() < 6 {
         return None;
     }
-    let indent = |line: &Line| line.text.len() - line.text.trim_start_matches(' ').len();
-    let shared = lines.iter().filter(|line| !line.text.trim().is_empty()).map(indent).min().unwrap_or(0);
+    let filled = lines.iter().map(|line| line.text.as_str()).filter(|text| !text.trim().is_empty());
+    let shared = filled
+        .map(|text| &text[..text.len() - text.trim_start_matches([' ', '\t']).len()])
+        .reduce(|a, b| &a[..a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count()])
+        .unwrap_or("");
     let mut out = String::new();
+    // How deep does not matter, but a Makefile needs tabs and no spaces.
+    if shared.contains('\t') {
+        out.push('\t');
+    }
     for line in lines {
         out.push(sign(line));
         // A blank line may be shorter than that.
-        out.push_str(line.text.get(shared..).unwrap_or(""));
+        out.push_str(line.text.get(shared.len()..).unwrap_or(""));
         out.push('\n');
     }
     Some(Print::Text(out))
@@ -384,5 +391,29 @@ mod tests {
             }
         }
         eprintln!("{commits} commits, {hunks} hunks, {hidden} hidden, {renamed} renames in them");
+    }
+
+    /// A tab that becomes spaces breaks a Makefile, and looks the same on screen.
+    #[test]
+    fn other_whitespace_is_something_new() {
+        let similar = |hunks: &[&[&str]]| {
+            let hunk = |lines: &&[&str]| {
+                let count = |sign| lines.iter().filter(|line| line.starts_with(sign)).count();
+                format!("@@ -1,{} +1,{} @@\n{}\n", count('-'), count('+'), lines.join("\n"))
+            };
+            let hunks: String = hunks.iter().map(hunk).collect();
+            find(&parse(&format!("diff --git a/f b/f\n--- a/f\n+++ b/f\n{hunks}")), |_| false)
+        };
+        let hidden = |first, second| !similar(&[first, second]).shown(true, true, (0, 1)).is_empty();
+        let rename: &[&str] = &["-\tget_user a", "+\tload_user a"];
+        assert!(hidden(rename, &["-\tget_user b", "+\tload_user b"]));
+        assert!(!hidden(rename, &["-\tget_user b", "+    load_user b"]), "a rename and a lost tab");
+        assert!(!hidden(rename, &["-\tget_user b", "+\tload_user b\r"]), "a rename and a line end");
+        assert!(!hidden(&["+NAME = \"a\tb\""], &["+NAME = \"a    b\""]), "a tab inside of a text");
+        assert!(!hidden(&["+\trun_it now"], &["+    run_it now"]), "a tab in front");
+        // Deeper by a tab is still the same, as it is with spaces.
+        assert!(hidden(&["+\trun_it now"], &["+\t\trun_it now"]));
+        let key = |line| similar(&[&[line]]).keys[0][0].clone();
+        assert_ne!(key("+\trun"), key("+    run"), "hidden by hand is the code as it was");
     }
 }

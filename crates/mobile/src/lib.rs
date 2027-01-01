@@ -73,7 +73,7 @@ fn session() -> Result<Arc<Session>> {
 
 fn open(account: &Account) {
     let client = Client::new(account.server.clone(), account.issuer.clone(), account.tokens.clone())
-        .with_key(key(&account.server, &account.login));
+        .with_key(key(&account.server, &account.login), 0);
     *lock(&SESSION) = Some(Arc::new(Session {
         client,
         me: account.login.clone(),
@@ -270,7 +270,10 @@ fn run(name: &str, args: Value) -> Result<String> {
                 _ => session.conversation(&repo, number),
             }
         }
-        "files" => text(&view::files(&client.diff(&repo()?, number()?)?)),
+        "files" => {
+            let (head, diff) = client.diff(&repo()?, number()?)?;
+            text(&view::files(&head, &diff))
+        }
         "commits" => {
             let repo = repo()?;
             let mut commits = client.commits(&repo, number()?)?;
@@ -288,7 +291,9 @@ fn run(name: &str, args: Value) -> Result<String> {
                 None => None,
             };
             let event = string("event")?;
-            text(&client.review(&repo()?, number()?, &event, &string("body")?, line.as_ref())?)
+            // The commit that was on screen, not one that was pushed since.
+            let commit = string("commit")?;
+            text(&client.review(&repo()?, number()?, &event, &string("body")?, &commit, line.as_ref())?)
         }
         "merge" => text(&client.merge(&repo()?, number()?, &string("style")?, &string("sha")?)?),
         "set_open" => text(&client.set_open(&repo()?, number()?, get(&args, "open")?)?),

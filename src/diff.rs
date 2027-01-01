@@ -135,4 +135,17 @@ mod tests {
         }
         eprintln!("{checked} commits agree");
     }
+
+    #[test]
+    fn quoted_paths_without_a_hunk() {
+        // An empty file is only named in this line, and these end like the first of the two names.
+        for (line, path) in [
+            (r#""a/say \" b" "b/say \" b""#, "say \" b"),
+            (r#""a/x\\" "b/x\\""#, "x\\"),
+            (r#""a/a\tb" "b/a\tb""#, "a\tb"),
+            ("a/a b/a b/a b/a", "a b/a"),
+        ] {
+            assert_eq!(parse::<()>(&format!("diff --git {line}\nnew file mode 100644\n"))[0].path, path);
+        }
+    }
 }

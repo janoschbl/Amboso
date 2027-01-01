@@ -3,8 +3,8 @@
 <p align="center">A native Forgejo client for Linux and Android, with your notifications, pull requests and issues.</p>
 
 <p align="center">
-<a href="https://github.com/janoschbl/Amboso/releases/latest"><img src="docs/assets/download-linux.svg" width="250" alt="Download for Linux"></a>
-<a href="https://github.com/janoschbl/Amboso/releases/latest"><img src="docs/assets/download-android.svg" width="250" alt="Download for Android"></a>
+<a href="https://github.com/janoschbl/Amboso/releases/latest/download/amboso-linux-x86_64.tar.gz"><img src="docs/assets/download-linux.svg" width="250" alt="Download for Linux"></a>
+<a href="https://github.com/janoschbl/Amboso/releases/latest/download/amboso-android.apk"><img src="docs/assets/download-android.svg" width="250" alt="Download for Android"></a>
 </p>
 
 <p align="center"><a href="#setup">Setup</a> · <a href="#android-app">Android app</a> · <a href="#features">Features</a> · <a href="#development">Development</a></p>
@@ -45,9 +45,20 @@
 
 ## Setup
 
-Finished builds will be on the [releases page](https://github.com/janoschbl/Amboso/releases/latest) from the first release on.
-Until then Amboso is built on your machine. This is the desktop app, which runs on Linux. The phone app
-has [its own section](#android-app).
+This is the desktop app, which runs on Linux. The phone app has [its own section](#android-app).
+
+### Download
+
+```bash
+curl -L https://github.com/janoschbl/Amboso/releases/latest/download/amboso-linux-x86_64.tar.gz | tar xz
+amboso/install.sh
+```
+
+The script adds Amboso to your app launcher, and the folder can be deleted after that. Do the same again
+to update. It needs a 64 bit Intel or AMD computer, a graphics card with Vulkan, and a system from 2023 or
+newer, such as Ubuntu 23.04, Debian 12 or Fedora 37.
+
+Then start Amboso, enter your server and sign in through the browser.
 
 ### With an agent ![Claude Code](https://img.shields.io/badge/Claude_Code-D97757?logo=claude&logoColor=white) ![Codex](https://img.shields.io/badge/Codex-000000?logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyBmaWxsPSJ3aGl0ZSIgcm9sZT0iaW1nIiB2aWV3Qm94PSIwIDAgMjQgMjQiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI%2BPHRpdGxlPk9wZW5BSTwvdGl0bGU%2BPHBhdGggZD0iTTIyLjI4MTkgOS44MjExYTUuOTg0NyA1Ljk4NDcgMCAwIDAtLjUxNTctNC45MTA4IDYuMDQ2MiA2LjA0NjIgMCAwIDAtNi41MDk4LTIuOUE2LjA2NTEgNi4wNjUxIDAgMCAwIDQuOTgwNyA0LjE4MThhNS45ODQ3IDUuOTg0NyAwIDAgMC0zLjk5NzcgMi45IDYuMDQ2MiA2LjA0NjIgMCAwIDAgLjc0MjcgNy4wOTY2IDUuOTggNS45OCAwIDAgMCAuNTExIDQuOTEwNyA2LjA1MSA2LjA1MSAwIDAgMCA2LjUxNDYgMi45MDAxQTUuOTg0NyA1Ljk4NDcgMCAwIDAgMTMuMjU5OSAyNGE2LjA1NTcgNi4wNTU3IDAgMCAwIDUuNzcxOC00LjIwNTggNS45ODk0IDUuOTg5NCAwIDAgMCAzLjk5NzctMi45MDAxIDYuMDU1NyA2LjA1NTcgMCAwIDAtLjc0NzUtNy4wNzI5em0tOS4wMjIgMTIuNjA4MWE0LjQ3NTUgNC40NzU1IDAgMCAxLTIuODc2NC0xLjA0MDhsLjE0MTktLjA4MDQgNC43NzgzLTIuNzU4MmEuNzk0OC43OTQ4IDAgMCAwIC4zOTI3LS42ODEzdi02LjczNjlsMi4wMiAxLjE2ODZhLjA3MS4wNzEgMCAwIDEgLjAzOC4wNTJ2NS41ODI2YTQuNTA0IDQuNTA0IDAgMCAxLTQuNDk0NSA0LjQ5NDR6bS05LjY2MDctNC4xMjU0YTQuNDcwOCA0LjQ3MDggMCAwIDEtLjUzNDYtMy4wMTM3bC4xNDIuMDg1MiA0Ljc4MyAyLjc1ODJhLjc3MTIuNzcxMiAwIDAgMCAuNzgwNiAwbDUuODQyOC0zLjM2ODV2Mi4zMzI0YS4wODA0LjA4MDQgMCAwIDEtLjAzMzIuMDYxNUw5Ljc0IDE5Ljk1MDJhNC40OTkyIDQuNDk5MiAwIDAgMS02LjE0MDgtMS42NDY0ek0yLjM0MDggNy44OTU2YTQuNDg1IDQuNDg1IDAgMCAxIDIuMzY1NS0xLjk3MjhWMTEuNmEuNzY2NC43NjY0IDAgMCAwIC4zODc5LjY3NjVsNS44MTQ0IDMuMzU0My0yLjAyMDEgMS4xNjg1YS4wNzU3LjA3NTcgMCAwIDEtLjA3MSAwbC00LjgzMDMtMi43ODY1QTQuNTA0IDQuNTA0IDAgMCAxIDIuMzQwOCA3Ljg3MnptMTYuNTk2MyAzLjg1NThMMTMuMTAzOCA4LjM2NCAxNS4xMTkyIDcuMmEuMDc1Ny4wNzU3IDAgMCAxIC4wNzEgMGw0LjgzMDMgMi43OTEzYTQuNDk0NCA0LjQ5NDQgMCAwIDEtLjY3NjUgOC4xMDQydi01LjY3NzJhLjc5Ljc5IDAgMCAwLS40MDctLjY2N3ptMi4wMTA3LTMuMDIzMWwtLjE0Mi0uMDg1Mi00Ljc3MzUtMi43ODE4YS43NzU5Ljc3NTkgMCAwIDAtLjc4NTQgMEw5LjQwOSA5LjIyOTdWNi44OTc0YS4wNjYyLjA2NjIgMCAwIDEgLjAyODQtLjA2MTVsNC44MzAzLTIuNzg2NmE0LjQ5OTIgNC40OTkyIDAgMCAxIDYuNjgwMiA0LjY2ek04LjMwNjUgMTIuODYzbC0yLjAyLTEuMTYzOGEuMDgwNC4wODA0IDAgMCAxLS4wMzgtLjA1NjdWNi4wNzQyYTQuNDk5MiA0LjQ5OTIgMCAwIDEgNy4zNzU3LTMuNDUzN2wtLjE0Mi4wODA1TDguNzA0IDUuNDU5YS43OTQ4Ljc5NDggMCAwIDAtLjM5MjcuNjgxM3ptMS4wOTc2LTIuMzY1NGwyLjYwMi0xLjQ5OTggMi42MDY5IDEuNDk5OHYyLjk5OTRsLTIuNTk3NCAxLjQ5OTctMi42MDY3LTEuNDk5N1oiLz48L3N2Zz4%3D)
 
@@ -55,7 +66,7 @@ has [its own section](#android-app).
 Set up Amboso from https://github.com/janoschbl/Amboso
 ```
 
-### By hand
+### From source
 
 You need git and a recent stable [Rust](https://rustup.rs) (I use 1.99).
 
@@ -68,15 +79,16 @@ scripts/install.sh
 The script makes a release build and adds Amboso to your app launcher. The program stays in this
 folder, so don't delete it afterwards. To update, run `git pull` and the script again.
 
-Then start Amboso, enter your server and sign in through the browser.
-
 ## Android app
 
 The phone app has the same inbox, conversations, diffs, reviews and merges. Its pages are native
 Jetpack Compose, and everything below them is the Rust code of the desktop app. It needs Android 9 or
 newer.
 
-The APK will be on the [releases page](https://github.com/janoschbl/Amboso/releases/latest) as well. To build it yourself, connect the phone with USB debugging on and run:
+[Download the APK](https://github.com/janoschbl/Amboso/releases/latest/download/amboso-android.apk) on the phone and open it. Android asks once whether
+your browser may install apps. To update, do the same again.
+
+To build it yourself, connect the phone with USB debugging on and run:
 
 ```bash
 rustup target add aarch64-linux-android
@@ -229,6 +241,8 @@ cargo test --workspace
 - `AMBOSO_VIDEOS=<folder> cargo test these_files -- --nocapture` plays every file in a folder and
   prints how that went. With `AMBOSO_FUZZ=<seconds>`, `damaged_files` does it with broken copies
 - `scripts/seed.py` fills an empty test server
+- A tag like `v0.1.0` builds the Linux download on GitHub. `scripts/package-android.sh` builds the APK, which
+  needs the key of the published app
 - `uv run --with fonttools docs/assets/make.py` draws the pictures of this page again
 
 </details>

@@ -379,6 +379,8 @@ pub struct Line {
 
 #[derive(Serialize)]
 pub struct FileView {
+    /// The commit that the changes lead to, for comments on them.
+    pub head: String,
     pub path: String,
     pub old_path: String,
     pub change: &'static str,
@@ -392,13 +394,13 @@ pub struct FileView {
 
 const MOST_LINES: usize = 3000;
 
-pub fn files(text: &str) -> Vec<FileView> {
+pub fn files(head: &str, text: &str) -> Vec<FileView> {
     let mut files = diff::parse::<()>(text);
     diff::shorten(&mut files);
-    files.into_iter().map(file).collect()
+    files.into_iter().map(|one| file(head, one)).collect()
 }
 
-fn file(file: diff::File<()>) -> FileView {
+fn file(head: &str, file: diff::File<()>) -> FileView {
     let language = diff::language(&file.path);
     let colours = file.added + file.removed <= 6000;
     let mut lines = Vec::new();
@@ -434,6 +436,7 @@ fn file(file: diff::File<()>) -> FileView {
     let more = lines.len().saturating_sub(MOST_LINES);
     lines.truncate(MOST_LINES);
     FileView {
+        head: head.to_owned(),
         change: match file.change {
             FileChange::Added => "added",
             FileChange::Removed => "removed",

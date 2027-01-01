@@ -172,6 +172,7 @@ data class Conversation(
 
 @Immutable @Serializable
 data class FileView(
+    val head: String = "",
     val path: String,
     @SerialName("old_path") val oldPath: String,
     val change: String,

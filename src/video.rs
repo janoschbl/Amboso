@@ -555,7 +555,8 @@ impl Stream {
         if *at >= self.total || out.is_empty() {
             return Ok(0);
         }
-        let holds = |part: &Part| (part.start..part.start + part.bytes.len() as u64).contains(at);
+        // Without a sum, because the server may claim any start.
+        let holds = |part: &Part| at.checked_sub(part.start).is_some_and(|gap| gap < part.bytes.len() as u64);
         if !pieces.iter().any(holds) {
             if self.cancelled.load(Ordering::Relaxed) {
                 bail!("cancelled");
@@ -569,7 +570,9 @@ impl Stream {
         }
         let part = pieces.iter().find(|part| holds(part)).context("no bytes")?;
         let rest = &part.bytes[(*at - part.start) as usize..];
-        let count = rest.len().min(out.len());
+        // A part may be longer than the file is said to be.
+        let left = usize::try_from(self.total - *at).unwrap_or(usize::MAX);
+        let count = rest.len().min(out.len()).min(left);
         out[..count].copy_from_slice(&rest[..count]);
         *at += count as u64;
         Ok(count)
@@ -944,5 +947,25 @@ mod tests {
                 after.error
             );
         }
+    }
+
+    /// Nothing that a server claims about a part is trusted, and no sum of it may overflow.
+    #[test]
+    fn a_server_may_claim_any_place() {
+        let read = |start: u64, total: u64, at: u64| {
+            let part = move || Part { start, total, bytes: vec![7; 4] };
+            let stream = Stream {
+                fetch: Arc::new(move |_, _| Ok(part())),
+                shared: Player::start(Arc::new(|_, _| bail!("none")), (1, 1), true).0.shared.clone(),
+                total,
+                inner: Mutex::new((at, VecDeque::from([part()]))),
+                cancelled: AtomicBool::new(false),
+            };
+            stream.read(&mut [0; 9]).ok()
+        };
+        assert_eq!(read(u64::MAX - 1, 10, 0), None);
+        assert_eq!(read(u64::MAX - 3, u64::MAX, u64::MAX - 2), Some(2));
+        assert_eq!(read(0, 3, 1), Some(2));
+        assert_eq!(read(0, 9, 1), Some(3));
     }
 }

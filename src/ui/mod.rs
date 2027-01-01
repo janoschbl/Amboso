@@ -218,8 +218,9 @@ pub fn text_tab(
         .when_some(count, |this, count| this.child(meta(count.to_string()).font_weight(FontWeight::NORMAL)))
 }
 
+/// Starts where the rows of a list start. Directly below a header it needs `.px(px(16.))`.
 pub fn empty(text: impl Into<SharedString>) -> Div {
-    div().px(px(16.)).py(px(12.)).text_color(c(p().text_muted)).child(text.into())
+    div().px(px(10.)).py(px(12.)).text_color(c(p().text_muted)).child(text.into())
 }
 
 pub fn error_line(text: impl Into<SharedString>) -> Div {

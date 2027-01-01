@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -19,13 +21,23 @@ android {
         versionName = "0.1.0"
     }
 
+    // A file with storeFile, storePassword and keyAlias. Phones only take updates with the same key.
+    val key = providers.environmentVariable("AMBOSO_ANDROID_KEY")
+    if (key.isPresent) signingConfigs.create("published") {
+        val saved = Properties().apply { File(key.get()).inputStream().use { load(it) } }
+        storeFile = File(saved.getProperty("storeFile"))
+        storePassword = saved.getProperty("storePassword")
+        keyAlias = saved.getProperty("keyAlias")
+        keyPassword = saved.getProperty("storePassword")
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // For a build on your own machine. A published one needs a key of its own.
-            signingConfig = signingConfigs.getByName("debug")
+            // A build on your own machine has the key of that machine, a published one its own.
+            signingConfig = signingConfigs.getByName(if (key.isPresent) "published" else "debug")
         }
     }
 
