@@ -440,7 +440,8 @@ pub struct ReviewComment {
     pub path: String,
     #[serde(default)]
     pub diff_hunk: String,
-    /// Line in the new file, 0 when the comment is on a removed line.
+    /// Line in the commit that wrote it, 0 when the comment is on a removed line. Later commits may
+    /// have moved it, and only `diff_hunk` says what it is about.
     #[serde(default, deserialize_with = "null")]
     pub position: u32,
     #[serde(default, deserialize_with = "null")]
@@ -978,9 +979,30 @@ impl Client {
         self.get_all(&format!("/repos/{repo}/pulls/{number}/commits?files=false&verification=false"))
     }
 
-    pub fn diff(&self, repo: &str, number: u64) -> Result<String> {
-        let bytes = self.call("GET", &format!("/repos/{repo}/pulls/{number}.diff"), None)?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    /// The commit that the changes lead to, and the changes. Its lines are what comments are about.
+    /// It is empty if the server does not tell, as it does when the target branch is gone.
+    pub fn diff(&self, repo: &str, number: u64) -> Result<(String, String)> {
+        #[derive(Deserialize)]
+        struct Newest {
+            sha: String,
+        }
+        // Not the head of the pull request: after a push that one is ahead of the diff for a moment.
+        let head = || {
+            let path = format!("/repos/{repo}/pulls/{number}/commits?limit=1&files=false&verification=false");
+            let commits: Option<Vec<Newest>> = self.get(&path).unwrap_or_default();
+            commits.unwrap_or_default().into_iter().next().map(|commit| commit.sha).unwrap_or_default()
+        };
+        let mut before = head();
+        for _ in 0..5 {
+            let bytes = self.call("GET", &format!("/repos/{repo}/pulls/{number}.diff"), None)?;
+            let after = head();
+            if before == after {
+                return Ok((after, String::from_utf8_lossy(&bytes).into_owned()));
+            }
+            // Something was pushed in between, so nobody knows which one this diff is of.
+            before = after;
+        }
+        bail!(t("Hier wird gerade ständig gepusht.", "Somebody keeps pushing here right now."))
     }
 
     /// Returns the id of the new comment.
@@ -1061,13 +1083,15 @@ impl Client {
         ))
     }
 
-    /// `event` is `APPROVED`, `REQUEST_CHANGES` or `COMMENT`.
+    /// `event` is `APPROVED`, `REQUEST_CHANGES` or `COMMENT`. `commit` is the one that was looked at:
+    /// without it the server takes the newest, which may have other lines and code nobody has seen.
     pub fn review(
         &self,
         repo: &str,
         number: u64,
         event: &str,
         body: &str,
+        commit: &str,
         line: Option<&LineRef>,
     ) -> Result<()> {
         let comments: Vec<Value> = line
@@ -1083,7 +1107,7 @@ impl Client {
         self.call(
             "POST",
             &format!("/repos/{repo}/pulls/{number}/reviews"),
-            Some(&json!({ "event": event, "body": body, "comments": comments })),
+            Some(&json!({ "event": event, "body": body, "commit_id": commit, "comments": comments })),
         )
         .map(drop)
     }
