@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::{RangeHighlight, TextViewState};
@@ -19,8 +19,8 @@ use super::{
     meta, meta_box, state_look, subject_menu, text_tab,
 };
 use crate::api::{
-    Client, Commit, Details, Event, Kind, LineRef, Message, ReviewComment, SignedOut, Spot, State, Subject,
-    User,
+    Client, Commit, Details, Event, Issue, Kind, LineRef, Message, ReviewComment, SignedOut, Spot, State,
+    Subject, User,
 };
 use crate::diff::{self, Change, File, FileChange};
 use crate::history::Place;
@@ -29,6 +29,13 @@ use crate::markdown::{Media, media_name, mention_ranges, mentions, prepare};
 use crate::similar::{self, Similar};
 use crate::store::Review;
 use crate::theme::{self, MONO_FONT, c, ca, p};
+use amboso_core::story::{self, Link, Tone, links, merge_styles, participants, reviewers};
+
+actions!(rename, [CancelRename]);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("escape", CancelRename, Some("Rename > Input"))]);
+}
 
 /// Where a freshly opened tab lands.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -96,13 +103,6 @@ enum RowKind {
     Speech,
     /// One line about something that happened.
     Note { icon: &'static str, color: u32 },
-}
-
-/// A pull request, issue or commit that a line in the history is about.
-#[derive(Clone, PartialEq, Debug)]
-struct Link {
-    label: String,
-    url: String,
 }
 
 struct Row {
@@ -284,6 +284,9 @@ pub struct IssueView {
     draft: Option<(String, Vec<PendingImage>)>,
     sending: bool,
     send_error: Option<SharedString>,
+    /// The new title while it is being written, and what listens to the Enter key in it.
+    renaming: Option<(Entity<InputState>, Subscription)>,
+    title_error: Option<SharedString>,
     merging: bool,
     /// The commit that was newest when the merge was asked for.
     merge_head: String,
@@ -452,6 +455,8 @@ impl IssueView {
             draft: None,
             sending: false,
             send_error: None,
+            renaming: None,
+            title_error: None,
             merging: false,
             merge_head: String::new(),
             merge_style: None,
@@ -1130,12 +1135,140 @@ impl IssueView {
         .detach();
     }
 
+    fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.subject.title.clone();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Titel", "Title")));
+        input.update(cx, |input, cx| {
+            input.set_value(title, window, cx);
+            input.focus(window, cx);
+        });
+        let enter = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.rename(cx);
+            }
+        });
+        self.renaming = Some((input, enter));
+        self.title_error = None;
+        cx.notify();
+    }
+
+    fn stop_rename(&mut self, cx: &mut Context<Self>) {
+        self.renaming = None;
+        self.title_error = None;
+        cx.notify();
+    }
+
+    fn rename(&mut self, cx: &mut Context<Self>) {
+        let Some((input, _)) = &self.renaming else { return };
+        let title = input.read(cx).value().to_string();
+        if title.trim() == self.subject.title.trim() {
+            return self.stop_rename(cx);
+        }
+        self.change_title(move |client, repo, number| client.rename(repo, number, &title), cx);
+    }
+
+    fn change_title(
+        &mut self,
+        work: impl FnOnce(&Client, &str, u64) -> anyhow::Result<Issue> + std::marker::Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sending {
+            return;
+        }
+        self.sending = true;
+        self.title_error = None;
+        cx.notify();
+        let (client, repo, number) = (self.client.clone(), self.subject.repo.clone(), self.subject.number);
+        let job = cx.background_executor().spawn(async move { work(&client, &repo, number) });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.sending = false;
+                match result {
+                    Ok(issue) => {
+                        this.renaming = None;
+                        this.subject = issue.subject(&this.subject.repo);
+                        cx.emit(IssueEvent::Subject(this.subject.clone()));
+                        this.refresh(cx);
+                        cx.emit(IssueEvent::Changed);
+                    }
+                    Err(error) => {
+                        if error.is::<SignedOut>() {
+                            cx.emit(IssueEvent::SignedOut);
+                        }
+                        this.title_error = Some(format!("{error:#}").into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The title with a pencil next to it, or the field to write a new one.
+    fn title(&self, may_edit: bool, cx: &mut Context<Self>) -> Div {
+        let button = |id: &'static str| Button::new(id).h(px(28.)).px(px(10.));
+        if let Some((input, _)) = &self.renaming {
+            return h_flex()
+                .key_context("Rename")
+                .on_action(cx.listener(|this, _: &CancelRename, _, cx| this.stop_rename(cx)))
+                .flex_1()
+                .min_w_0()
+                .gap(px(8.))
+                .child(div().flex_1().min_w_0().child(Input::new(input).disabled(self.sending)))
+                .child(
+                    button("rename-save")
+                        .primary()
+                        .label(t("Speichern", "Save"))
+                        .loading(self.sending)
+                        .disabled(self.sending)
+                        .on_click(cx.listener(|this, _, _, cx| this.rename(cx))),
+                )
+                .child(
+                    button("rename-cancel")
+                        .ghost()
+                        .label(t("Abbrechen", "Cancel"))
+                        .on_click(cx.listener(|this, _, _, cx| this.stop_rename(cx))),
+                );
+        }
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .items_start()
+            .gap(px(4.))
+            .child(
+                div()
+                    .min_w_0()
+                    .pt(px(2.))
+                    .text_size(px(17.))
+                    .line_height(px(24.))
+                    .line_clamp(2)
+                    .text_ellipsis()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.subject.title.clone()),
+            )
+            .when(may_edit, |this| {
+                this.child(
+                    Button::new("rename")
+                        .ghost()
+                        .flex_none()
+                        .size(px(28.))
+                        .icon(menu_icon("pencil"))
+                        .tooltip(t("Umbenennen", "Rename"))
+                        .on_click(cx.listener(|this, _, window, cx| this.start_rename(window, cx))),
+                )
+            })
+    }
+
     /// Two lines, so that the conversation gets the room: title and actions, then facts and pages.
     fn header(&self, wide: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (state_icon, color, state_text) = state_look(self.subject.kind, self.subject.state);
         let pull = self.details.as_ref().and_then(|details| details.pull.as_ref());
         let can_push = self.details.as_ref().is_some_and(|details| details.repo.permissions.push);
         let mergeable = self.subject.state == State::Open && pull.is_some() && can_push;
+        let own = self.details.as_ref().is_some_and(|details| details.issue.user.login == self.me);
+        let may_edit = own || can_push;
+        let renaming = self.renaming.is_some();
         let repo = self.subject.repo.clone();
         let button = |id: &'static str| Button::new(id).h(px(28.)).px(px(10.));
         let (ask, run, menu) = (self.subject.clone(), self.subject.clone(), self.subject.clone());
@@ -1148,18 +1281,9 @@ impl IssueView {
                 h_flex()
                     .items_start()
                     .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .pt(px(2.))
-                            .text_size(px(17.))
-                            .line_height(px(24.))
-                            .line_clamp(2)
-                            .text_ellipsis()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.subject.title.clone()),
-                    )
+                    .child(self.title(may_edit, cx))
+                    // The buttons keep their places while the title is written: a double click on "Save"
+                    // must not land on the one that starts an agent.
                     .when(wide, |this| {
                         this.child(
                             button("ask-t3")
@@ -1184,6 +1308,21 @@ impl IssueView {
                                 }),
                         )
                     })
+                    .when(self.subject.state == State::Draft && may_edit, |this| {
+                        this.child(
+                            button("remove-wip")
+                                .label(t("WIP entfernen", "Remove WIP"))
+                                .tooltip(t(
+                                    "Kein Entwurf mehr: nimmt „WIP:“ aus dem Titel",
+                                    "No longer a draft: takes “WIP:” out of the title",
+                                ))
+                                .loading(self.sending && !renaming)
+                                .disabled(self.sending || renaming)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.change_title(Client::remove_wip, cx);
+                                })),
+                        )
+                    })
                     .when(mergeable, |this| {
                         this.child(button("merge").primary().label(t("Mergen", "Merge")).on_click(
                             cx.listener(|this, _, _, cx| {
@@ -1206,6 +1345,7 @@ impl IssueView {
                             }),
                     ),
             )
+            .when_some(self.title_error.clone(), |this, error| this.child(error_line(error).pt(px(6.))))
             .child(
                 h_flex()
                     .min_h(px(34.))
@@ -2212,23 +2352,6 @@ enum Send {
     Open(bool),
 }
 
-fn merge_styles(repo: &crate::api::Repo) -> Vec<(&'static str, &'static str)> {
-    [
-        (repo.allow_merge_commits, "merge", t("Merge-Commit", "Merge commit")),
-        (repo.allow_squash_merge, "squash", t("Zu einem Commit zusammenfassen", "Squash")),
-        (repo.allow_rebase, "rebase", t("Rebase, dann Fast-Forward", "Rebase, then fast-forward")),
-        (
-            repo.allow_rebase_explicit,
-            "rebase-merge",
-            t("Rebase mit Merge-Commit", "Rebase with merge commit"),
-        ),
-        (repo.allow_fast_forward_only_merge, "fast-forward-only", t("Nur Fast-Forward", "Fast-forward only")),
-    ]
-    .into_iter()
-    .filter_map(|(allowed, id, label)| allowed.then_some((id, label)))
-    .collect()
-}
-
 /// Lock files and generated code hide what matters.
 fn is_bulky(file: &File) -> bool {
     file.added + file.removed > 1500 || is_lock_file(&file.path)
@@ -2561,59 +2684,6 @@ fn sidebar(details: &Details) -> impl IntoElement + use<> {
         })
 }
 
-/// Everybody who wrote something, the author first.
-fn participants(details: &Details) -> Vec<User> {
-    let spoke = details
-        .events
-        .iter()
-        .filter(|event| match event.kind.as_str() {
-            "comment" | "code" => true,
-            // A review nobody has sent yet is not out in the open.
-            "review" => !details
-                .reviews
-                .iter()
-                .any(|review| review.id == event.review_id && review.state == "PENDING"),
-            _ => false,
-        })
-        .map(|event| &event.user);
-    let mut people: Vec<User> = Vec::new();
-    for user in std::iter::once(&details.issue.user).chain(spoke) {
-        if !user.login.is_empty() && !people.iter().any(|other| other.login == user.login) {
-            people.push(user.clone());
-        }
-    }
-    people
-}
-
-/// The newest verdict of everybody, then who was asked and has not answered yet.
-fn reviewers(details: &Details) -> Vec<(User, Option<&str>)> {
-    let mut people: Vec<(User, Option<&str>)> = Vec::new();
-    let author = &details.issue.user.login;
-    for review in details.reviews.iter().filter(|review| !review.dismissed && review.user.login != *author) {
-        let state = review.state.as_str();
-        // Somebody who was asked, or asked again, has not answered yet.
-        let verdict = match state {
-            "APPROVED" | "REQUEST_CHANGES" | "COMMENT" => Some(state),
-            "REQUEST_REVIEW" => None,
-            _ => continue,
-        };
-        match people.iter_mut().find(|(user, _)| user.login == review.user.login) {
-            // A later remark does not take back an approval.
-            Some((_, old)) if state != "COMMENT" => *old = verdict,
-            Some(_) => {}
-            None => people.push((review.user.clone(), verdict)),
-        }
-    }
-    let requested = details.pull.iter().flat_map(|pull| &pull.requested_reviewers);
-    for user in requested {
-        // The server also lists people here who have answered.
-        if !people.iter().any(|(other, _)| other.login == user.login) {
-            people.push((user.clone(), None));
-        }
-    }
-    people
-}
-
 /// Rendered Markdown in which your own name is marked.
 fn speech(
     body: &str,
@@ -2728,185 +2798,18 @@ fn build_rows(
     rows
 }
 
+/// How a line in the history looks here.
 fn describe(event: &Event, details: &Details) -> Option<(RowKind, String)> {
-    let note = |icon, color, text: &str| Some((RowKind::Note { icon, color }, text.to_owned()));
-    let quiet = p().text_muted;
-    let pull = details.pull.is_some();
-    match event.kind.as_str() {
-        "comment" => Some((RowKind::Speech, String::new())),
-        "review" => {
-            let state = details
-                .reviews
-                .iter()
-                .find(|review| review.id == event.review_id)
-                .map(|review| review.state.as_str());
-            match state {
-                Some("APPROVED") => note("check-circle-fill", p().green, t("hat freigegeben", "approved")),
-                Some("REQUEST_CHANGES") => {
-                    note("x-circle-fill", p().red, t("möchte Änderungen", "requested changes"))
-                }
-                // Drafts of a review nobody has sent yet.
-                Some("PENDING") => None,
-                _ => note("eye", quiet, t("hat den Code kommentiert", "reviewed")),
-            }
-        }
-        "pull_push" => {
-            let push: serde_json::Value = serde_json::from_str(&event.body).unwrap_or_default();
-            let count = push["commit_ids"].as_array().map_or(0, Vec::len);
-            if push["is_force_push"].as_bool() == Some(true) {
-                return note(
-                    "repo-push",
-                    p().amber,
-                    t("hat den Branch überschrieben", "force-pushed the branch"),
-                );
-            }
-            let text = match count {
-                1 => t("hat einen Commit gepusht", "pushed a commit").to_owned(),
-                _ => format!("{} {count} {}", t("hat", "pushed"), t("Commits gepusht", "commits")),
-            };
-            note("git-commit", quiet, &text)
-        }
-        "close" => note(
-            if pull { "git-pull-request-closed" } else { "issue-closed" },
-            p().red,
-            t("hat geschlossen", "closed this"),
-        ),
-        "reopen" => note(
-            if pull { "git-pull-request" } else { "issue-opened" },
-            p().green,
-            t("hat wieder geöffnet", "reopened this"),
-        ),
-        "merge_pull" => note("git-merge", p().merged, t("hat gemergt", "merged this")),
-        "label" => {
-            let label = event.label.as_ref()?.name.clone();
-            let text = if event.body == "1" {
-                format!("{} {label}{}", t("hat das Label", "added the label"), t(" gesetzt", ""))
-            } else {
-                format!("{} {label}{}", t("hat das Label", "removed the label"), t(" entfernt", ""))
-            };
-            note("tag", quiet, &text)
-        }
-        "assignees" => {
-            let name = event.assignee.as_ref().map(|user| user.login.clone()).unwrap_or_default();
-            let text = if event.removed_assignee {
-                format!("{} {name}{}", t("hat", "unassigned"), t(" die Zuweisung entzogen", ""))
-            } else {
-                format!("{} {name}{}", t("hat das", "assigned"), t(" zugewiesen", ""))
-            };
-            note("person", quiet, &text)
-        }
-        "review_request" => {
-            let name = event.assignee.as_ref().map(|user| user.login.clone()).unwrap_or_default();
-            let text = if event.removed_assignee {
-                format!(
-                    "{} {name}{}",
-                    t("hat die Review-Anfrage an", "removed the review request for"),
-                    t(" zurückgezogen", "")
-                )
-            } else {
-                format!("{} {name}{}", t("hat", "requested a review from"), t(" um ein Review gebeten", ""))
-            };
-            note("eye", quiet, &text)
-        }
-        "change_title" => note(
-            "pencil",
-            quiet,
-            &format!(
-                "{} „{}“ → „{}“",
-                t("hat den Titel geändert:", "changed the title:"),
-                event.old_title,
-                event.new_title
-            ),
-        ),
-        "delete_branch" => note("git-branch", quiet, t("hat den Branch gelöscht", "deleted the branch")),
-        "lock" => note("lock", quiet, t("hat die Diskussion gesperrt", "locked the conversation")),
-        "unlock" => note("lock", quiet, t("hat die Diskussion entsperrt", "unlocked the conversation")),
-        "commit_ref" => {
-            note("git-commit", quiet, t("hat das in einem Commit erwähnt", "mentioned this in a commit"))
-        }
-        "issue_ref" | "pull_ref" | "comment_ref" => {
-            note("link-external", quiet, t("hat das erwähnt in", "mentioned this in"))
-        }
-        "milestone" => note("tag", quiet, t("hat den Meilenstein geändert", "changed the milestone")),
-        // The code comments themselves are shown inside their review.
-        "code" => None,
-        // Something newer than this app: better a plain name than a hole in the history.
-        other => note("dot-fill", quiet, &other.replace('_', " ")),
-    }
-}
-
-/// More commits than this in one push are a link to all of them.
-const MOST_COMMITS: usize = 8;
-
-/// Where a line in the history leads to. Pull requests and issues open here, commits in the browser.
-fn links(event: &Event, details: &Details, base: &str, repo: &str) -> Vec<Link> {
-    let short = |sha: &str| sha.chars().take(8).collect::<String>();
-    let commit = |sha: &str| Link { label: short(sha), url: format!("{base}/{repo}/commit/{sha}") };
-    match event.kind.as_str() {
-        "pull_push" => {
-            let push: serde_json::Value = serde_json::from_str(&event.body).unwrap_or_default();
-            let shas: Vec<&str> =
-                push["commit_ids"].as_array().into_iter().flatten().filter_map(|sha| sha.as_str()).collect();
-            if push["is_force_push"].as_bool() == Some(true) {
-                // The branch before and after.
-                let [old, new] = shas[..] else { return Vec::new() };
-                return vec![Link {
-                    label: format!("{} → {}", short(old), short(new)),
-                    url: format!("{base}/{repo}/compare/{old}..{new}"),
-                }];
-            }
-            let mut links: Vec<Link> = shas.iter().take(MOST_COMMITS).map(|sha| commit(sha)).collect();
-            if shas.len() > MOST_COMMITS {
-                links.push(Link {
-                    label: format!("+{}", shas.len() - MOST_COMMITS),
-                    url: format!("{base}/{repo}/pulls/{}/commits", details.issue.number),
-                });
-            }
-            links
-        }
-        "merge_pull" => details
-            .pull
-            .iter()
-            .filter(|pull| !pull.merge_commit_sha.is_empty())
-            .map(|pull| commit(&pull.merge_commit_sha))
-            .collect(),
-        "commit_ref" => commit_link(&event.body, base).into_iter().collect(),
-        "issue_ref" | "pull_ref" | "comment_ref" => event
-            .ref_issue
-            .iter()
-            .map(|issue| {
-                let subject = issue.subject(repo);
-                let anchor = event.ref_comment.as_ref().filter(|comment| comment.id > 0);
-                let anchor = anchor.map(|comment| format!("#issuecomment-{}", comment.id));
-                Link {
-                    label: format!("{}#{} {}", subject.repo, subject.number, subject.title),
-                    url: format!("{base}/{}{}", subject.path(), anchor.unwrap_or_default()),
-                }
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// The server names a commit as `<a href="/owner/name/commit/sha">Its title</a>`.
-fn commit_link(html: &str, base: &str) -> Option<Link> {
-    let (path, rest) = html.split_once("href=\"")?.1.split_once('"')?;
-    let title = rest.split_once('>')?.1.rsplit_once("</a>")?.0;
-    // The path may start with the folder the server runs in, which `base` has as well.
-    let mut parts = path.rsplit('/');
-    let (sha, section, name, owner) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-    if section != "commit" || sha.is_empty() || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let title = title
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&#34;", "\"")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&amp;", "&");
-    let label = if title.trim().is_empty() { sha.chars().take(8).collect() } else { title };
-    Some(Link { label, url: format!("{base}/{owner}/{name}/commit/{sha}") })
+    let note = story::describe(event, details)?;
+    let color = match note.tone {
+        Tone::Quiet => p().text_muted,
+        Tone::Good => p().green,
+        Tone::Bad => p().red,
+        Tone::Warn => p().amber,
+        Tone::Merged => p().merged,
+    };
+    let speech = note.icon == story::SPEECH;
+    Some((if speech { RowKind::Speech } else { RowKind::Note { icon: note.icon, color } }, note.text))
 }
 
 #[cfg(test)]

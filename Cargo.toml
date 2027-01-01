@@ -1,3 +1,6 @@
+[workspace]
+members = ["crates/core", "crates/mobile"]
+
 [package]
 name = "amboso"
 version = "0.1.0"
@@ -6,12 +9,11 @@ license = "MIT"
 description = "A native Forgejo client built with GPUI"
 
 [dependencies]
+amboso-core = { path = "crates/core" }
 anyhow = "1"
-base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 directories = "6"
 futures = "0.3"
-getrandom = "0.3"
 gpui-kit = { version = "=0.7.1", features = ["tree-sitter-languages"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 keyring = { version = "3", default-features = false, features = ["async-secret-service", "async-io", "crypto-rust", "apple-native", "windows-native"] }
@@ -27,6 +29,7 @@ ureq = { version = "3", features = ["json"] }
 url = "2"
 
 [dev-dependencies]
+getrandom = "0.3"
 gpui-kit = { version = "=0.7.1", features = ["test-support"] }
 
 [profile.dev]
@@ -39,3 +42,8 @@ opt-level = 1
 [profile.release]
 lto = "thin"
 strip = true
+
+# The phone app: small first, and a crash inside a request must not take the app down.
+[profile.mobile]
+inherits = "release"
+codegen-units = 1

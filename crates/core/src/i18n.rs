@@ -4,8 +4,14 @@ use std::sync::OnceLock;
 
 use chrono::{DateTime, Local, Utc};
 
+static GERMAN: OnceLock<bool> = OnceLock::new();
+
+/// For systems that do not tell the language through the environment. Call it before anything else.
+pub fn speak_german(german: bool) {
+    let _ = GERMAN.set(german);
+}
+
 pub fn german() -> bool {
-    static GERMAN: OnceLock<bool> = OnceLock::new();
     *GERMAN.get_or_init(|| {
         ["AMBOSO_LANG", "LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"]
             .iter()

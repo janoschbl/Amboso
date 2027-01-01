@@ -1,11 +1,10 @@
 //! Blocking Forgejo REST client. Call it from the background executor.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
-use gpui_kit::http_client::{self, AsyncBody, HttpClient};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -13,8 +12,7 @@ use ureq::http;
 
 use crate::i18n::t;
 use crate::markdown::Media;
-use crate::video::Part;
-use crate::{auth, markdown, store};
+use crate::{auth, markdown};
 
 const PAGE: usize = 50;
 const MAX_PAGES: usize = 40;
@@ -28,6 +26,26 @@ pub struct Tokens {
     pub refresh: String,
     #[serde(default)]
     pub expires: Option<DateTime<Utc>>,
+}
+
+/// Stores a renewed login. Refresh tokens work once, so losing one ends the session.
+type Keep = fn(&str, &Tokens) -> Result<()>;
+static KEEP: OnceLock<Keep> = OnceLock::new();
+
+/// Every app has its own safe place for logins and names it once at the start.
+pub fn keep_tokens_with(save: Keep) {
+    let _ = KEEP.set(save);
+}
+
+fn keep(key: &str, tokens: &Tokens) -> Result<()> {
+    KEEP.get().map_or(Ok(()), |save| save(key, tokens))
+}
+
+/// Some bytes of a file. A server that cannot send parts sends everything from the start.
+pub struct Part {
+    pub start: u64,
+    pub total: u64,
+    pub bytes: Vec<u8>,
 }
 
 /// Forgejo writes `null` where a list or text is empty.
@@ -530,13 +548,13 @@ fn agent() -> &'static ureq::Agent {
     })
 }
 
-struct Reply {
-    status: u16,
-    headers: http::HeaderMap,
-    body: Vec<u8>,
+pub struct Reply {
+    pub status: u16,
+    pub headers: http::HeaderMap,
+    pub body: Vec<u8>,
 }
 
-fn send(method: &str, url: &str, headers: &[(&str, &str)], body: Option<Vec<u8>>) -> Result<Reply> {
+pub fn send(method: &str, url: &str, headers: &[(&str, &str)], body: Option<Vec<u8>>) -> Result<Reply> {
     let mut request = http::Request::builder().method(method).uri(url);
     for (name, value) in headers {
         request = request.header(*name, *value);
@@ -647,7 +665,7 @@ impl Client {
             ],
         )?;
         *tokens = fresh;
-        if let Err(error) = store::save_tokens(&self.key, &tokens) {
+        if let Err(error) = keep(&self.key, &tokens) {
             eprintln!("amboso: could not store the renewed login: {error:#}");
         }
         Ok(tokens.access.clone())
@@ -1102,6 +1120,36 @@ impl Client {
             .map(drop)
     }
 
+    /// The answer has the title as the server kept it.
+    pub fn rename(&self, repo: &str, number: u64, title: &str) -> Result<Issue> {
+        let title = clean_title(title)?;
+        let path = format!("/repos/{repo}/issues/{number}");
+        Ok(serde_json::from_slice(&self.call("PATCH", &path, Some(&json!({ "title": title })))?)?)
+    }
+
+    /// Takes the mark for unfinished work out of the title. That is all a draft is on Forgejo.
+    pub fn remove_wip(&self, repo: &str, number: u64) -> Result<Issue> {
+        // Somebody may have renamed it since the page was loaded.
+        let issue: Issue = self.get(&format!("/repos/{repo}/issues/{number}"))?;
+        let draft = |issue: &Issue| issue.pull_request.as_ref().is_some_and(|pull| pull.draft);
+        if !draft(&issue) {
+            return Ok(issue);
+        }
+        let title = without_wip(&issue.title).context(t(
+            "Im Titel steht außer WIP nichts, oder der Server nutzt ein anderes Zeichen dafür. Benenne ihn um.",
+            "The title is nothing but WIP, or the server uses another mark for it. Rename it instead.",
+        ))?;
+        let issue = self.rename(repo, number, &title)?;
+        anyhow::ensure!(
+            !draft(&issue),
+            t(
+                "Für den Server ist das immer noch ein Entwurf. Benenne ihn um.",
+                "The server still sees a draft. Rename it instead.",
+            )
+        );
+        Ok(issue)
+    }
+
     /// Links may carry the server's own idea of its address. Bring them to the one we use.
     pub fn localize(&self, url: &str) -> String {
         match url.strip_prefix(&self.issuer) {
@@ -1142,7 +1190,7 @@ impl Client {
     }
 
     /// Loads something a comment shows. Only our own server gets the token.
-    fn fetch(&self, url: &str, headers: &[(&str, &str)]) -> Result<Reply> {
+    pub fn fetch(&self, url: &str, headers: &[(&str, &str)]) -> Result<Reply> {
         let token;
         let mut headers = headers.to_vec();
         if self.own_path(url).is_some() {
@@ -1196,7 +1244,7 @@ fn content_range(value: &str) -> Option<(u64, u64)> {
 }
 
 /// Runs `work` for every item, a few at a time, and keeps the order.
-fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..items.len().min(8))
@@ -1215,6 +1263,36 @@ fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) ->
     });
     done.sort_by_key(|(index, _)| *index);
     done.into_iter().map(|(_, result)| result).collect()
+}
+
+/// How many bytes of a title Forgejo keeps. It cuts off the rest without a word.
+pub const TITLE_LIMIT: usize = 255;
+
+/// One line without space around it, or why it cannot be a title.
+pub fn clean_title(title: &str) -> Result<String> {
+    let title = title.split(['\r', '\n']).map(str::trim).filter(|part| !part.is_empty());
+    let title = title.collect::<Vec<_>>().join(" ");
+    // The server would keep the old one and say that all went well.
+    anyhow::ensure!(!title.is_empty(), t("Der Titel darf nicht leer sein.", "The title cannot be empty."));
+    anyhow::ensure!(title.len() <= TITLE_LIMIT, t("Der Titel ist zu lang.", "The title is too long."));
+    Ok(title)
+}
+
+/// The title of a draft without the marks that make it one. `None` if it has none that is known,
+/// or nothing else. `WIP:` and `[WIP]` are Forgejo's own, a server can be set up to use others.
+fn without_wip(title: &str) -> Option<String> {
+    let strip = |marks: &[&str]| {
+        let mut rest = title.trim();
+        while let Some(next) = marks.iter().find_map(|mark| {
+            let start = rest.get(..mark.len())?;
+            start.eq_ignore_ascii_case(mark).then(|| rest[mark.len()..].trim_start())
+        }) {
+            rest = next;
+        }
+        (rest != title.trim()).then_some(rest)
+    };
+    let rest = strip(&["WIP:", "[WIP]"]).or_else(|| strip(&["Draft:", "[Draft]", "(Draft)", "WIP"]))?;
+    (!rest.is_empty()).then(|| rest.to_owned())
 }
 
 /// Comments and reviews count as words. A push does not answer a question.
@@ -1272,50 +1350,6 @@ pub struct LineRef {
     pub old: u32,
 }
 
-/// Loads avatars, pictures and previews of videos in comments for GPUI. The token goes to our server only.
-pub struct ImageHttp(pub Mutex<Option<Arc<Client>>>);
-
-impl HttpClient for ImageHttp {
-    fn user_agent(&self) -> Option<&http_client::http::HeaderValue> {
-        None
-    }
-
-    fn proxy(&self) -> Option<&http_client::Url> {
-        None
-    }
-
-    fn send(
-        &self,
-        request: http_client::http::Request<AsyncBody>,
-    ) -> futures::future::BoxFuture<'static, anyhow::Result<http_client::Response<AsyncBody>>> {
-        let client = self.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let url = request.uri().to_string();
-        let (sender, receiver) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
-            let reply = match client {
-                Some(client) => match markdown::poster_source(&url).map(str::to_owned) {
-                    Some(video) => {
-                        let fetch = Arc::new(move |start, length| client.fetch_part(&video, start, length));
-                        let body = crate::video::poster(fetch);
-                        Ok(Reply { status: 200, headers: http::HeaderMap::new(), body })
-                    }
-                    None => client.fetch(&url, &[]),
-                },
-                None => self::send("GET", &url, &[], None),
-            };
-            let _ = sender.send(reply);
-        });
-        Box::pin(async move {
-            let reply = receiver.await??;
-            let mut response = http_client::Response::builder().status(reply.status);
-            if let Some(kind) = reply.headers.get("content-type") {
-                response = response.header("content-type", kind.as_bytes());
-            }
-            Ok(response.body(AsyncBody::from(reply.body))?)
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{Client, Event, Kind, Notification, Tokens, read_talk, side_by_side};
@@ -1326,6 +1360,37 @@ mod tests {
             "created_at": format!("2026-12-27T20:{:02}:00Z", id),
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn titles() {
+        use super::{TITLE_LIMIT, clean_title, without_wip};
+        for (title, rest) in [
+            ("WIP: One", Some("One")),
+            ("wip:One", Some("One")),
+            ("[Wip]One", Some("One")),
+            ("  WIP:   One ", Some("One")),
+            ("WIP: [WIP] wip: One", Some("One")),
+            ("WIP: WIPE the disk: [WIP]", Some("WIPE the disk: [WIP]")),
+            // Only the marks that made it a draft go.
+            ("WIP: Draft: One", Some("Draft: One")),
+            ("[Draft] Ä", Some("Ä")),
+            ("draft: One", Some("One")),
+            ("WIP One", Some("One")),
+            ("WIP: ", None),
+            ("[WIP]WIP:", None),
+            ("One WIP:", None),
+            ("🚧 One", None),
+            ("Ää", None),
+            ("", None),
+        ] {
+            assert_eq!(without_wip(title).as_deref(), rest, "{title}");
+        }
+        assert_eq!(clean_title(" a \r\n\n b\n").unwrap(), "a b");
+        assert!(clean_title(" \n ").is_err());
+        assert!(clean_title(&"x".repeat(TITLE_LIMIT)).is_ok());
+        // It counts bytes, not letters.
+        assert!(clean_title(&"ä".repeat(TITLE_LIMIT / 2 + 1)).is_err());
     }
 
     #[test]
@@ -1447,7 +1512,7 @@ mod tests {
             }
         });
         let id = client.comment("o/r", 7, "hello").unwrap();
-        let markdown = client.upload_image("o/r", id, std::path::Path::new("assets/app.png")).unwrap();
+        let markdown = client.upload_image("o/r", id, std::path::Path::new("../../assets/app.png")).unwrap();
         client.edit_comment("o/r", id, &markdown).unwrap();
         assert!(client.reactions("o/r", 7, 0, None).unwrap().is_empty());
         let added = client.reactions("o/r", 7, id, Some(("heart", false))).unwrap();

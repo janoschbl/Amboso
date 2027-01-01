@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <group
+        android:scaleX="1"
+        android:scaleY="1"
+        android:translateX="0.6"
+        android:translateY="-1">
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M7 6h15v3.2c-3.9.3-6.3 1.9-6.9 4.2-.4 1.500.3 2.700 1.900 3.400l2 .9V20H6v-2.300l2-.9c1.500-.7 2.200-1.900 1.900-3.300-.3-1.300-1.300-2-2.900-2.200V6Z M6 6.500v4.700C3.200 10.900 1.200 9.300.8 6.500H6Z" />
+    </group>
+</vector>

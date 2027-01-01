@@ -2,14 +2,11 @@
 
 extern crate gpui_kit as gpui;
 
-mod api;
 mod assets;
-mod auth;
 mod diff;
 mod history;
-mod i18n;
+mod images;
 mod instance;
-mod markdown;
 mod notify;
 mod similar;
 mod store;
@@ -19,6 +16,8 @@ mod ui;
 mod video;
 
 use std::sync::{Arc, Mutex};
+
+use amboso_core::{api, auth, i18n, markdown};
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
@@ -41,6 +40,7 @@ macro_rules! route {
 }
 
 fn main() {
+    api::keep_tokens_with(store::save_tokens);
     let errand = instance::Errand::from_args(std::env::args().skip(1));
     let (errands, inbox) = futures::channel::mpsc::unbounded();
     let own = errands.clone();
@@ -56,7 +56,8 @@ fn main() {
         theme::apply(true, cx);
         shell::bind_keys(cx);
         ui::suggest::bind_keys(cx);
-        let images = Arc::new(api::ImageHttp(Mutex::new(None)));
+        ui::issue::bind_keys(cx);
+        let images = Arc::new(images::ImageHttp(Mutex::new(None)));
         cx.set_http_client(images.clone());
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(size(px(1360.), px(860.)), cx)),

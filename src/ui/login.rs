@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use anyhow::Context as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
@@ -159,7 +160,10 @@ fn connect(
         Some(access) => Tokens { access, refresh: String::new(), expires: None },
         None => {
             let _ = found.send(());
-            auth::sign_in(&server, cancel)?
+            let attempt = auth::begin(&server)?;
+            open::that_detached(&attempt.url)
+                .context(t("Der Browser ließ sich nicht öffnen.", "Could not open the browser."))?;
+            attempt.wait(cancel, None)?
         }
     };
     let client = Client::new(server.base.clone(), server.issuer, tokens.clone());
