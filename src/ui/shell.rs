@@ -346,15 +346,16 @@ impl Shell {
             loop {
                 let (server, key, known) = (server.clone(), key.clone(), known.clone());
                 let job = cx.background_executor().spawn(async move {
+                    let round = store::round(&key);
                     let Some(tokens) = store::load_tokens(&key) else { anyhow::bail!(SignedOut) };
                     // Same person as the last time: start with what is kept. The first poll finds out
                     // whether the server still agrees.
                     if let Some((me, issuer)) = known {
-                        return Ok((Arc::new(Client::new(server, issuer, tokens).with_key(key)), me));
+                        return Ok((Arc::new(Client::new(server, issuer, tokens).with_key(key, round)), me));
                     }
                     let issuer = crate::auth::discover(&server)
                         .map_or_else(|_| server.clone(), |server| server.issuer);
-                    let client = Client::new(server, issuer, tokens).with_key(key);
+                    let client = Client::new(server, issuer, tokens).with_key(key, round);
                     let me = client.me()?;
                     Ok((Arc::new(client), me))
                 });

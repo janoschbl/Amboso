@@ -1,9 +1,10 @@
 //! What survives a restart. Tokens live in the system keyring; everything else is one JSON file.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
@@ -118,6 +119,9 @@ impl Review {
 }
 
 pub fn config_dir() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("amboso-test-config-{}", std::process::id()));
+    }
     if let Some(dir) = std::env::var_os("AMBOSO_CONFIG_DIR") {
         return dir.into();
     }
@@ -241,7 +245,7 @@ impl Settings {
 /// A separate config folder also means a file instead of the shared keyring, so a test
 /// instance never touches the real login.
 fn use_keyring() -> bool {
-    std::env::var_os("AMBOSO_CONFIG_DIR").is_none()
+    !cfg!(test) && std::env::var_os("AMBOSO_CONFIG_DIR").is_none()
 }
 
 /// `key` names the account, see `account_key`.
@@ -266,7 +270,40 @@ pub fn load_tokens(key: &str) -> Option<Tokens> {
     })
 }
 
-pub fn save_tokens(key: &str, tokens: &Tokens) -> Result<()> {
+/// How often each account signed in or out. A request that is still on its way may renew the login
+/// from before that, and it must not come back.
+///
+/// The lock is held for every change, because without a keyring all accounts are in one file.
+static ROUNDS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+fn rounds() -> MutexGuard<'static, BTreeMap<String, u64>> {
+    ROUNDS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Ask for it before `load_tokens`, and give it back to `renew_tokens`.
+pub fn round(key: &str) -> u64 {
+    rounds().get(key).copied().unwrap_or_default()
+}
+
+/// Somebody signed in. Returns the round of this login.
+pub fn save_tokens(key: &str, tokens: &Tokens) -> Result<u64> {
+    let mut rounds = rounds();
+    write_tokens(key, tokens)?;
+    let round = rounds.entry(key.to_owned()).or_default();
+    *round += 1;
+    Ok(*round)
+}
+
+/// The same login with new tokens. Nothing happens if it is not the current one any more.
+pub fn renew_tokens(key: &str, round: u64, tokens: &Tokens) -> Result<()> {
+    let rounds = rounds();
+    if rounds.get(key).copied().unwrap_or_default() != round {
+        return Ok(());
+    }
+    write_tokens(key, tokens)
+}
+
+fn write_tokens(key: &str, tokens: &Tokens) -> Result<()> {
     if let Some(entry) = entry(key) {
         if entry.set_password(&serde_json::to_string(tokens)?).is_ok() {
             return forget_in_file(key);
@@ -287,6 +324,8 @@ fn forget_in_file(key: &str) -> Result<()> {
 }
 
 pub fn delete_tokens(key: &str) {
+    let mut rounds = rounds();
+    *rounds.entry(key.to_owned()).or_default() += 1;
     if let Some(entry) = entry(key) {
         let _ = entry.delete_credential();
     }
