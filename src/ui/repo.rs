@@ -91,11 +91,12 @@ impl Render for RepoView {
                 .when(open == value, |this| this.text_color(c(p().text)).font_weight(FontWeight::SEMIBOLD))
                 .hover(|style| style.text_color(c(p().text)))
         };
+        let list = div().id("items").flex_1().min_h_0().overflow_y_scroll().px(px(6.)).py(px(10.));
         v_flex()
             .size_full()
             .child(
                 h_flex()
-                    .px(px(20.))
+                    .px(px(16.))
                     .pt(px(16.))
                     .justify_between()
                     .child(
@@ -103,12 +104,14 @@ impl Render for RepoView {
                     )
                     .child(
                         icon_button("web", "link-external", t("Im Browser öffnen", "Open in browser"))
+                            // The icon ends where the tabs below end, the button goes past that.
+                            .mr(px(-6.))
                             .on_click(move |_, _, cx| cx.open_url(&url)),
                     ),
             )
             .child(
                 h_flex()
-                    .px(px(20.))
+                    .px(px(16.))
                     .gap(px(20.))
                     .border_b_1()
                     .border_color(c(p().border))
@@ -138,7 +141,7 @@ impl Render for RepoView {
                             .on_click(cx.listener(move |this, _, _, cx| this.show(this.kind, false, cx))),
                     ),
             )
-            .child(div().id("items").flex_1().min_h_0().overflow_y_scroll().p(px(10.)).map(|this| {
+            .child(list.map(|this| {
                 match self.lists.get(&(kind, open)) {
                     None => this.child(empty(t("Lädt…", "Loading…"))),
                     Some(Err(error)) => this.child(error_line(error.clone()).p(px(10.))),
