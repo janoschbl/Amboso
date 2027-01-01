@@ -1131,7 +1131,8 @@ impl IssueView {
             return;
         }
         let input = if matches!(what, Send::Line) { &self.line_composer } else { &self.composer };
-        let body = input.read(cx).value().trim().to_owned();
+        let typed = input.read(cx).value().trim_end().to_owned();
+        let body = typed.trim_start().to_owned();
         if matches!(what, Send::Comment)
             && (self.editing.is_some() || !self.images.is_empty())
             && (!body.is_empty() || !self.images.is_empty())
@@ -1146,6 +1147,7 @@ impl IssueView {
         }
         let (client, repo, number) = (self.client.clone(), self.subject.repo.clone(), self.subject.number);
         let line = self.line.clone();
+        let about = line.clone();
         let seen = self.seen();
         // Not the newest one: the server has to refuse what nobody has looked at.
         let head = self.merge_head.clone();
@@ -1177,10 +1179,13 @@ impl IssueView {
                     Ok(comment) => {
                         this.merging = false;
                         if matches!(what, Send::Line) {
-                            this.line = None;
-                            this.line_composer.update(cx, |input, cx| input.set_value("", window, cx));
+                            let done = take_out(&this.line_composer, &typed, window, cx);
+                            // Somebody may be writing about another line by now.
+                            if done && this.line == about {
+                                this.line = None;
+                            }
                         } else if !matches!(what, Send::Merge(_)) {
-                            this.composer.update(cx, |input, cx| input.set_value("", window, cx));
+                            take_out(&this.composer, &typed, window, cx);
                             this.jump = Some(comment.map_or(Jump::End, Jump::Comment));
                         }
                         this.refresh(cx);
@@ -2348,6 +2353,22 @@ fn diff_size(added: usize, removed: usize) -> Div {
         .text_size(px(12.))
         .child(div().text_color(c(p().green)).child(format!("+{added}")))
         .child(div().text_color(c(p().red)).child(format!("−{removed}")))
+}
+
+/// Takes what was sent out of a field and leaves what was typed since. True if nothing is left.
+fn take_out(input: &Entity<TextareaState>, sent: &str, window: &mut Window, cx: &mut App) -> bool {
+    let now = input.read(cx).value().to_string();
+    let rest = now.strip_prefix(sent).filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+    let left = rest.map_or(now.as_str(), str::trim_start).to_owned();
+    let empty = left.is_empty();
+    if left != now {
+        input.update(cx, |input, cx| {
+            let end = left.len();
+            input.set_value(left, window, cx);
+            input.set_selected_range(end..end, cx);
+        });
+    }
+    empty
 }
 
 /// The code a comment was written under. The last line is the one it is about.
@@ -3771,6 +3792,41 @@ mod tests {
             assert_eq!(added(&view, window), ["second"]);
             // The newest commit that was known when it was asked for.
             assert_eq!(view.read_with(window, |view, _| view.seen()), "one");
+        }
+
+        /// The server needs a moment, and people go on typing.
+        #[gpui_kit::test]
+        fn what_is_typed_while_sending_stays(cx: &mut TestAppContext) {
+            let (_pr, view, window) = open("o/type", cx);
+            let (text, line) =
+                view.read_with(window, |view, _| (view.composer.clone(), view.line_composer.clone()));
+            let value = |input: &Entity<TextareaState>, cx: &mut VisualTestContext| {
+                input.read_with(cx, |input, _| input.value().to_string())
+            };
+            for (after, left) in [("first", ""), ("first\n\nand more", "and more"), ("else", "else")] {
+                type_in(text.clone(), "first", window);
+                window.update(|window, cx| view.update(cx, |view, cx| view.send(Send::Comment, window, cx)));
+                type_in(text.clone(), after, window);
+                window.run_until_parked();
+                assert_eq!(value(&text, window), left);
+
+                write(&view, Some(20), window);
+                type_in(line.clone(), "first", window);
+                window.update(|window, cx| view.update(cx, |view, cx| view.send(Send::Line, window, cx)));
+                type_in(line.clone(), after, window);
+                window.run_until_parked();
+                assert_eq!(value(&line, window), left);
+                assert_eq!(view.read_with(window, |view, _| view.line.is_some()), !left.is_empty());
+            }
+            // Another line was chosen meanwhile.
+            write(&view, Some(20), window);
+            type_in(line.clone(), "first", window);
+            window.update(|window, cx| view.update(cx, |view, cx| view.send(Send::Line, window, cx)));
+            write(&view, Some(21), window);
+            type_in(line.clone(), "about 21", window);
+            window.run_until_parked();
+            assert_eq!(value(&line, window), "about 21");
+            assert_eq!(view.read_with(window, |view, _| view.line.as_ref().map(|line| line.new)), Some(21));
         }
 
         /// A click that was aimed at the diff before this one.
