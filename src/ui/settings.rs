@@ -158,7 +158,10 @@ impl Render for Preferences {
                                     .child(t("Einstellungen", "Settings")),
                             )
                             .child(
+                                // The cross ends where the switches end. The button is 6 px wider, and the cross 3 px
+                                // smaller than its picture.
                                 icon_button("close-settings", "x", t("Schließen", "Close"))
+                                    .mr(px(-9.))
                                     .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                             ),
                     )

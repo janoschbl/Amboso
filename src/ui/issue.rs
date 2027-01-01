@@ -1148,6 +1148,8 @@ impl IssueView {
                 h_flex()
                     .items_start()
                     .gap(px(8.))
+                    // The icon at the end is above the end of the tabs, and its button goes past that.
+                    .mr(px(-6.))
                     .child(
                         div()
                             .flex_1()
@@ -1267,9 +1269,10 @@ impl IssueView {
             .count();
         Some(
             v_flex()
-                .mx(px(20.))
+                // Together the padding of the header, so its text is below the title.
+                .mx(px(6.))
                 .mt(px(12.))
-                .p(px(14.))
+                .p(px(10.))
                 .gap(px(12.))
                 .rounded(px(8.))
                 .bg(c(p().raised))
@@ -1469,6 +1472,8 @@ impl IssueView {
                 }))
             });
         h_flex()
+            // The padding of the first button, for when this is on a line of its own.
+            .ml(px(-5.))
             .gap(px(2.))
             .children(REACTIONS.iter().enumerate().filter_map(|(i, &(name, emoji))| {
                 let users: Vec<_> =
@@ -1507,6 +1512,9 @@ impl IssueView {
         let line = h_flex()
             .flex_wrap()
             .gap_x(px(6.))
+            // Above the text of the message: its padding and its border. There is no room to move the
+            // message out instead, the picture is in the way.
+            .pl(px(15.))
             .child(name)
             .when(!row.action.is_empty(), |this| {
                 this.child(div().text_color(c(p().text_muted)).child(row.action.clone()))
@@ -1833,8 +1841,8 @@ impl IssueView {
 
     fn files_page(&self, wide: bool, cx: &mut Context<Self>) -> AnyElement {
         let state = match &self.files {
-            None => return empty(t("Lädt…", "Loading…")).into_any_element(),
-            Some(Err(error)) => return error_line(error.clone()).p(px(20.)).into_any_element(),
+            None => return empty(t("Lädt…", "Loading…")).px(px(16.)).into_any_element(),
+            Some(Err(error)) => return error_line(error.clone()).px(px(16.)).py(px(20.)).into_any_element(),
             Some(Ok(state)) => state,
         };
         let names = state.files.iter().enumerate().map(|(index, file)| {
@@ -1885,7 +1893,8 @@ impl IssueView {
                         .w(px(230.))
                         .flex_none()
                         .h_full()
-                        .p(px(10.))
+                        .px(px(8.))
+                        .py(px(10.))
                         .border_r_1()
                         .border_color(c(p().border))
                         .overflow_y_scroll()
@@ -1912,7 +1921,7 @@ impl IssueView {
                 let count = |sight| state.sights.iter().flatten().filter(|one| **one == sight).count();
                 h_flex()
                     .w_full()
-                    .px(px(14.))
+                    .px(px(16.))
                     .py(px(9.))
                     .gap(px(12.))
                     .child(meta(hidden_summary(count(Sight::Same), count(Sight::Done))))
@@ -1936,7 +1945,7 @@ impl IssueView {
             Some(&DiffRow::Hidden(file, first, last)) => h_flex()
                 .id(("hidden", index))
                 .w_full()
-                .px(px(14.))
+                .px(px(16.))
                 .py(px(7.))
                 .gap(px(8.))
                 .cursor_pointer()
@@ -1959,7 +1968,7 @@ impl IssueView {
                 let header = h_flex()
                     .id(("file", file_index))
                     .w_full()
-                    .px(px(14.))
+                    .px(px(16.))
                     .py(px(9.))
                     .gap(px(8.))
                     .bg(c(p().raised))
@@ -2008,13 +2017,14 @@ impl IssueView {
             } else {
                 t("Kein Inhalt geändert", "No content changed")
             })
+            .px(px(16.))
             .into_any_element(),
             Some(&DiffRow::Hunk(file, hunk)) => {
                 let (at, sight) = (hunk, state.sights[file][hunk]);
                 let hunk = &state.files[file].hunks[hunk];
                 h_flex()
                     .w_full()
-                    .px(px(14.))
+                    .px(px(16.))
                     .py(px(5.))
                     .gap(px(12.))
                     .child(
@@ -2063,9 +2073,9 @@ impl IssueView {
             }
             Some(&DiffRow::Thread(thread)) => div()
                 .w_full()
-                .px(px(14.))
+                .px(px(6.))
                 .py(px(8.))
-                .child(v_flex().w_full().p(px(14.)).gap(px(14.)).rounded(px(10.)).bg(c(p().raised)).children(
+                .child(v_flex().w_full().p(px(10.)).gap(px(14.)).rounded(px(10.)).bg(c(p().raised)).children(
                     state.threads[thread].comments.iter().map(|inline| {
                         h_flex()
                             .id(("thread-message", inline.comment.id as u64))
@@ -2099,7 +2109,7 @@ impl IssueView {
                 .into_any_element(),
             Some(DiffRow::Compose) => v_flex()
                 .w_full()
-                .px(px(14.))
+                .px(px(16.))
                 .py(px(8.))
                 .gap(px(8.))
                 .child(self.line_field.clone())
@@ -2137,8 +2147,8 @@ impl IssueView {
 
     fn commits_page(&self) -> AnyElement {
         let commits = match &self.commits {
-            None => return empty(t("Lädt…", "Loading…")).into_any_element(),
-            Some(Err(error)) => return error_line(error.clone()).p(px(20.)).into_any_element(),
+            None => return empty(t("Lädt…", "Loading…")).px(px(16.)).into_any_element(),
+            Some(Err(error)) => return error_line(error.clone()).px(px(16.)).py(px(20.)).into_any_element(),
             Some(Ok(commits)) => commits,
         };
         div()
@@ -2146,7 +2156,8 @@ impl IssueView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p(px(10.))
+            .px(px(6.))
+            .py(px(10.))
             .children(commits.iter().enumerate().map(|(index, commit)| {
                 let url = format!("{}/{}/commit/{}", self.client.base, self.subject.repo, commit.sha);
                 let title = commit.commit.message.lines().next().unwrap_or_default().to_owned();
@@ -2179,7 +2190,7 @@ impl Render for IssueView {
             .children(self.merge_bar(cx))
             .when_some(self.error.clone(), |this, error| {
                 this.child(
-                    h_flex().p(px(20.)).gap(px(16.)).child(error_line(error).flex_1()).child(
+                    h_flex().px(px(16.)).py(px(20.)).gap(px(16.)).child(error_line(error).flex_1()).child(
                         Button::new("retry")
                             .h(px(28.))
                             .px(px(12.))
@@ -2193,7 +2204,7 @@ impl Render for IssueView {
                 )
             })
             .map(|this| match (&self.details, self.page) {
-                (None, _) if self.error.is_none() => this.child(empty(t("Lädt…", "Loading…")).px(px(20.))),
+                (None, _) if self.error.is_none() => this.child(empty(t("Lädt…", "Loading…")).px(px(16.))),
                 (None, _) => this,
                 (Some(_), Page::Conversation) => this.child(self.conversation(wide, cx)),
                 (Some(_), Page::Files) => this.child(self.files_page(wide, cx)),
@@ -2533,7 +2544,7 @@ fn sidebar(details: &Details) -> impl IntoElement + use<> {
                     u32::from_str_radix(label.color.trim_start_matches('#'), 16).unwrap_or(p().text_muted);
                 h_flex()
                     .gap(px(8.))
-                    .child(div().mx(px(4.)).size(px(8.)).flex_none().rounded_full().bg(c(color)))
+                    .child(div().mr(px(8.)).size(px(8.)).flex_none().rounded_full().bg(c(color)))
                     .child(div().text_size(px(13.)).truncate().child(label.name.clone()))
             })))
         })

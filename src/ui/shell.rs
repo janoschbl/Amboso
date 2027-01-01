@@ -1668,7 +1668,8 @@ impl Shell {
             .child(
                 h_flex()
                     .gap(px(10.))
-                    .w(px(220.))
+                    // 12 + 210 + 420 + 210 fits the narrowest window, which is 860 wide.
+                    .w(px(210.))
                     .child(icon("amboso").size(px(20.)).text_color(c(p().accent)))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Amboso"))
                     .when(self.offline.is_some(), |this| {
@@ -1689,7 +1690,8 @@ impl Shell {
                     .id("search")
                     .w(px(420.))
                     .h(px(30.))
-                    .px(px(10.))
+                    .pl(px(8.))
+                    .pr(px(10.))
                     .gap(px(8.))
                     .rounded(px(6.))
                     .bg(c(p().surface))
@@ -1706,7 +1708,7 @@ impl Shell {
             )
             .child(
                 h_flex()
-                    .w(px(220.))
+                    .w(px(210.))
                     .pr(px(12.))
                     .gap(px(6.))
                     .justify_end()
@@ -1919,7 +1921,7 @@ impl Shell {
                     .flex_none()
                     .h(px(52.))
                     .pl(px(18.))
-                    .pr(px(10.))
+                    .pr(px(12.))
                     .gap(px(2.))
                     .child(
                         div()
@@ -2096,13 +2098,16 @@ impl Shell {
                 h_flex()
                     .id(("group", group as usize))
                     .w_full()
-                    .gap(px(6.))
-                    .px(px(6.))
+                    .gap(px(10.))
+                    .px(px(10.))
                     .py(px(4.))
                     .rounded(px(6.))
                     .cursor_pointer()
                     .hover(|style| style.bg(c(p().row_hover)))
-                    .child(icon(if folded { "chevron-right" } else { "chevron-down" }).size(px(12.)))
+                    // The margin makes it as wide as the icons of the rows, so the title is above their text.
+                    .child(
+                        icon(if folded { "chevron-right" } else { "chevron-down" }).size(px(12.)).mr(px(4.)),
+                    )
                     .child(
                         meta(group.title()).flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD),
                     )
@@ -2214,7 +2219,7 @@ impl Shell {
             .flex_none()
             .w_full()
             .h(px(40.))
-            .px(px(6.))
+            .px(px(8.))
             .gap(px(2.))
             .border_b_1()
             .border_color(c(p().border))
