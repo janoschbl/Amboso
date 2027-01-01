@@ -82,7 +82,10 @@ struct Inline {
 impl Inline {
     fn message(&self) -> Message {
         let comment = &self.comment;
-        let line = comment.position.max(comment.original_position);
+        let line = match quoted(comment).last() {
+            Some(line) => line.new.max(line.old),
+            None => comment.position.max(comment.original_position),
+        };
         Message {
             id: comment.id,
             login: comment.user.login.clone(),
@@ -213,6 +216,8 @@ struct Thread {
 }
 
 struct Files {
+    /// The commit that `files` lead to.
+    head: String,
     files: Vec<File>,
     collapsed: HashSet<usize>,
     threads: Vec<Thread>,
@@ -259,10 +264,15 @@ pub struct IssueView {
     list: ListState,
     files: Option<Result<Files, SharedString>>,
     files_load: Option<Task<()>>,
+    colours: Option<Task<()>>,
     /// The files are on their way, their colours may still follow after that.
     files_coming: bool,
     /// Something was pushed while a comment on a line was being written.
     files_stale: bool,
+    /// The head of the last diff that was on screen.
+    seen: String,
+    /// The newest head, and how often a diff that is older than it was read again.
+    tries: (String, u32),
     diff_list: ListState,
     /// Changes hidden (or brought back, if false) by hand, by their key.
     hidden: HashMap<String, bool>,
@@ -433,8 +443,11 @@ impl IssueView {
             list: ListState::new(0, ListAlignment::Top, px(800.)),
             files: None,
             files_load: None,
+            colours: None,
             files_coming: false,
             files_stale: false,
+            seen: String::new(),
+            tries: (String::new(), 0),
             diff_list: ListState::new(0, ListAlignment::Top, px(600.)),
             hidden: place.load_hidden(),
             show_hidden: false,
@@ -462,10 +475,7 @@ impl IssueView {
 
     /// The colours of the code belong to the theme it was read with.
     pub fn theme_changed(&mut self, cx: &mut Context<Self>) {
-        self.drop_files();
-        if self.page == Page::Files {
-            self.load_files(cx);
-        }
+        self.colour(cx);
         cx.notify();
     }
 
@@ -599,7 +609,11 @@ impl IssueView {
         cx.emit(IssueEvent::Subject(subject));
 
         let head = |details: &Details| details.pull.as_ref().map(|pull| pull.head.sha.clone());
-        let pushed = self.details.as_ref().is_some_and(|old| head(old) != head(&details));
+        let pushed = match (&self.details, &self.files) {
+            (Some(old), _) => head(old) != head(&details),
+            (None, Some(Ok(state))) => head(&details).is_some_and(|head| head != state.head),
+            _ => false,
+        };
 
         // Somebody who is at the end wants to see what comes next.
         let at_end = self.at_end();
@@ -690,7 +704,7 @@ impl IssueView {
     }
 
     fn drop_files(&mut self) {
-        (self.files, self.files_load, self.files_coming) = (None, None, false);
+        (self.files, self.files_load, self.colours, self.files_coming) = (None, None, None, false);
     }
 
     /// Whether the newest entry is on screen.
@@ -726,6 +740,7 @@ impl IssueView {
 
     fn turn_to(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
+        self.look();
         self.fetch(page, cx);
         cx.notify();
     }
@@ -747,18 +762,27 @@ impl IssueView {
 
     fn load_files(&mut self, cx: &mut Context<Self>) {
         let (client, repo, number) = (self.client.clone(), self.subject.repo.clone(), self.subject.number);
-        let theme = theme::highlight_theme();
         self.files_coming = true;
+        let newest = self.newest().to_owned();
         let job = cx.background_executor().spawn(async move {
-            let mut files = diff::parse(&client.diff(&repo, number)?);
+            let (mut head, diff) = client.diff(&repo, number)?;
+            if head.is_empty() {
+                head = newest;
+            }
+            let mut files = diff::parse(&diff);
             let similar = similar::find(&files, is_bulky);
             diff::shorten(&mut files);
-            anyhow::Ok((files, similar))
+            anyhow::Ok((head, files, similar))
         });
         self.files_load = Some(cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.files_coming = false;
+                // A comment was begun while this was on its way. It is read again after that.
+                if this.line.is_some() && matches!(this.files, Some(Ok(_))) {
+                    this.files_stale = true;
+                    return;
+                }
                 // What was opened or closed by hand stays that way after a push.
                 let before: HashMap<String, bool> = match &this.files {
                     Some(Ok(state)) => state
@@ -770,7 +794,7 @@ impl IssueView {
                     _ => HashMap::new(),
                 };
                 this.files = Some(match result {
-                    Ok((files, similar)) => {
+                    Ok((head, files, similar)) => {
                         let collapsed = files
                             .iter()
                             .enumerate()
@@ -783,6 +807,7 @@ impl IssueView {
                             .map(|(index, _)| index)
                             .collect();
                         Ok(Files {
+                            head,
                             files,
                             collapsed,
                             threads: Vec::new(),
@@ -793,21 +818,59 @@ impl IssueView {
                     }
                     Err(error) => Err(format!("{error:#}").into()),
                 });
+                this.look();
                 this.rebuild_diff(cx);
+                this.colour(cx);
                 cx.notify();
             });
-            // Reading can start before the colours are there.
-            let Ok(Some(mut files)) = this.read_with(cx, |this, _| match &this.files {
-                Some(Ok(state)) => Some(state.files.clone()),
-                _ => None,
-            }) else {
-                return;
-            };
-            let coloured = cx.background_executor().spawn(async move {
-                diff::highlight(&mut files, &theme);
-                files
+            // Right after a push the server still has the diff from before it. Not for ever, because
+            // the branch of a closed pull request may move on without it.
+            let Ok(Some(wait)) = this.update(cx, |this, _| this.wait_for_newer()) else { return };
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                this.files_stale = true;
+                this.reload_stale_files(cx);
             });
-            let files = coloured.await;
+        }));
+    }
+
+    /// The newest commit that is known here. The diff may be of an older one.
+    fn newest(&self) -> &str {
+        let pull = self.details.as_ref().and_then(|details| details.pull.as_ref());
+        pull.map_or("", |pull| pull.head.sha.as_str())
+    }
+
+    /// How long to wait before the diff is read again, if it is older than the newest commit.
+    fn wait_for_newer(&mut self) -> Option<std::time::Duration> {
+        let newest = self.newest().to_owned();
+        let Some(Ok(state)) = &self.files else { return None };
+        if newest.is_empty() || state.head == newest {
+            return None;
+        }
+        if self.tries.0 != newest {
+            self.tries = (newest, 0);
+        }
+        self.tries.1 += 1;
+        (self.tries.1 <= 5).then(|| std::time::Duration::from_secs(1 << (self.tries.1 - 1)))
+    }
+
+    /// Remembers which changes are on screen.
+    fn look(&mut self) {
+        if let (Page::Files, Some(Ok(state))) = (self.page, &self.files) {
+            self.seen = state.head.clone();
+        }
+    }
+
+    /// Reading can start before the colours are there.
+    fn colour(&mut self, cx: &mut Context<Self>) {
+        let Some(Ok(state)) = &self.files else { return };
+        let (mut files, theme) = (state.files.clone(), theme::highlight_theme());
+        let job = cx.background_executor().spawn(async move {
+            diff::highlight(&mut files, &theme);
+            files
+        });
+        self.colours = Some(cx.spawn(async move |this, cx| {
+            let files = job.await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(Ok(state)) = &mut this.files {
                     state.files = files;
@@ -840,11 +903,7 @@ impl IssueView {
             .collect();
         let mut threads: Vec<Thread> = Vec::new();
         for comment in &details.review_comments {
-            let line = LineRef {
-                path: comment.path.clone(),
-                new: comment.position,
-                old: if comment.position == 0 { comment.original_position } else { 0 },
-            };
+            let line = line_of(&state.files, comment);
             let mention = mentions(&comment.body, &self.me);
             let text = match old.remove(&comment.id).filter(|inline| inline.comment.body == comment.body) {
                 Some(inline) => inline.text,
@@ -880,15 +939,19 @@ impl IssueView {
         &mut self,
         file: usize,
         hunks: std::ops::RangeInclusive<usize>,
+        head: &str,
         hide: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(Ok(state)) = &self.files else { return };
-        for hunk in hunks {
+        // The click was meant for the diff that was on screen, and another one may have come since.
+        let keys = state.similar.keys.get(file).and_then(|keys| keys.get(hunks.clone()));
+        let Some(keys) = keys.filter(|_| state.head == head) else { return };
+        for (key, sight) in keys.iter().zip(&state.sights[file][hunks]) {
             // What is hidden or pinned already stays as it is, so that hiding a whole file does
             // not touch the reason why something in it is gone.
-            if state.sights[file][hunk] == Sight::Shown || !hide {
-                self.hidden.insert(state.similar.keys[file][hunk].clone(), hide);
+            if *sight == Sight::Shown || !hide {
+                self.hidden.insert(key.clone(), hide);
             }
         }
         self.place.save_hidden(&self.hidden);
@@ -1083,6 +1146,7 @@ impl IssueView {
         }
         let (client, repo, number) = (self.client.clone(), self.subject.repo.clone(), self.subject.number);
         let line = self.line.clone();
+        let seen = self.seen();
         // Not the newest one: the server has to refuse what nobody has looked at.
         let head = self.merge_head.clone();
         self.sending = true;
@@ -1091,9 +1155,9 @@ impl IssueView {
         let job = cx.background_executor().spawn(async move {
             match what {
                 Send::Comment => return client.comment(&repo, number, &body).map(Some),
-                Send::Line => client.review(&repo, number, "COMMENT", &body, line.as_ref())?,
-                Send::Approve => client.review(&repo, number, "APPROVED", &body, None)?,
-                Send::Reject => client.review(&repo, number, "REQUEST_CHANGES", &body, None)?,
+                Send::Line => client.review(&repo, number, "COMMENT", &body, &seen, line.as_ref())?,
+                Send::Approve => client.review(&repo, number, "APPROVED", &body, &seen, None)?,
+                Send::Reject => client.review(&repo, number, "REQUEST_CHANGES", &body, &seen, None)?,
                 Send::Merge(style) => client.merge(&repo, number, style, &head)?,
                 Send::Open(open) => {
                     // "Close with comment": the text goes first, like on the web.
@@ -1128,6 +1192,12 @@ impl IssueView {
             });
         })
         .detach();
+    }
+
+    /// The commit that a review is about: the last one whose changes were on screen, even if more was
+    /// pushed since. Without a look at the changes it is the newest one known here.
+    fn seen(&self) -> String {
+        if self.seen.is_empty() { self.newest().to_owned() } else { self.seen.clone() }
     }
 
     /// Two lines, so that the conversation gets the room: title and actions, then facts and pages.
@@ -1955,7 +2025,10 @@ impl IssueView {
                     meta(hidden_label(state, self.review, file, first, last)).flex_1().min_w_0().truncate(),
                 )
                 .child(meta(t("Anzeigen", "Show")).flex_none())
-                .on_click(cx.listener(move |this, _, _, cx| this.hide(file, first..=last, false, cx)))
+                .on_click({
+                    let head = state.head.clone();
+                    cx.listener(move |this, _, _, cx| this.hide(file, first..=last, &head, false, cx))
+                })
                 .into_any_element(),
             Some(&DiffRow::File(file_index)) => {
                 let file = &state.files[file_index];
@@ -1987,13 +2060,13 @@ impl IssueView {
                     .when(
                         self.review.hide_by_hand && state.sights[file_index].contains(&Sight::Shown),
                         |this| {
-                            let last = file.hunks.len() - 1;
+                            let (last, head) = (file.hunks.len() - 1, state.head.clone());
                             this.child(
                                 quiet_link(("hide-file", file_index), t("Ausblenden", "Hide")).on_click(
                                     cx.listener(move |this, _, _, cx| {
                                         // The header itself folds the file.
                                         cx.stop_propagation();
-                                        this.hide(file_index, 0..=last, true, cx);
+                                        this.hide(file_index, 0..=last, &head, true, cx);
                                     }),
                                 ),
                             )
@@ -2043,9 +2116,12 @@ impl IssueView {
                     .child(match sight {
                         Sight::Shown if self.review.hide_by_hand => {
                             quiet_link(("hide-hunk", index), t("Ausblenden", "Hide"))
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.hide(file, at..=at, true, cx)),
-                                )
+                                .on_click({
+                                    let head = state.head.clone();
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.hide(file, at..=at, &head, true, cx)
+                                    })
+                                })
                                 .into_any_element()
                         }
                         Sight::Shown | Sight::Pinned => div().into_any_element(),
@@ -2272,6 +2348,48 @@ fn diff_size(added: usize, removed: usize) -> Div {
         .text_size(px(12.))
         .child(div().text_color(c(p().green)).child(format!("+{added}")))
         .child(div().text_color(c(p().red)).child(format!("−{removed}")))
+}
+
+/// The code a comment was written under. The last line is the one it is about.
+fn quoted(comment: &ReviewComment) -> Vec<diff::Line> {
+    let mut files = diff::parse(&format!("diff --git a/x b/x\n{}", comment.diff_hunk.trim_end_matches('\n')));
+    diff::shorten(&mut files);
+    files.pop().and_then(|mut file| file.hunks.pop()).map(|hunk| hunk.lines).unwrap_or_default()
+}
+
+/// Where a comment stands in the diff on screen: at the lines it quotes, as `position` counts in the
+/// commit that wrote the line. At line 0, which is nowhere, when its code is gone.
+fn line_of(files: &[File], comment: &ReviewComment) -> LineRef {
+    let at = |new, old| LineRef { path: comment.path.clone(), new, old: if new == 0 { old } else { 0 } };
+    let quoted = quoted(comment);
+    let Some(last) = quoted.last() else { return at(comment.position, comment.original_position) };
+    let number = |line: &diff::Line| line.new.max(line.old);
+    // Without its old name a moved file is quoted as if all of it was new.
+    let moved = comment.diff_hunk.starts_with("@@ -0,0 ");
+    let same = |(a, b): &(&diff::Line, &diff::Line)| {
+        a.text == b.text && (a.change == b.change || moved && a.change == Change::Same)
+    };
+    let hunks = files
+        .iter()
+        .filter(|file| file.path == comment.path || file.old_path == comment.path)
+        .flat_map(|file| &file.hunks);
+    let places: Vec<(usize, &diff::Line)> = hunks
+        .flat_map(|hunk| (1..=hunk.lines.len()).map(|end| &hunk.lines[..end]))
+        .filter_map(|lines| {
+            let alike = lines.iter().rev().zip(quoted.iter().rev()).take_while(same).count();
+            (alike > 0).then(|| (alike, &lines[lines.len() - 1]))
+        })
+        .collect();
+    // A bracket, or a line that is there twice, may be another one. Then the line before it has to be
+    // the same as well, or the number.
+    let unique = places.len() == 1 && last.text.contains(char::is_alphanumeric);
+    let enough = if unique { 1 } else { quoted.len().min(2) };
+    let far = |line: &diff::Line| number(line).abs_diff(number(last));
+    places
+        .into_iter()
+        .max_by_key(|(alike, line)| (*alike, std::cmp::Reverse(far(line))))
+        .filter(|(alike, line)| *alike >= enough || far(line) == 0)
+        .map_or_else(|| at(0, 0), |(_, line)| at(line.new, line.old))
 }
 
 fn is_at(target: &LineRef, line: &diff::Line) -> bool {
@@ -3190,6 +3308,7 @@ mod tests {
         let read = |text: String| {
             let files = crate::diff::parse(&text);
             Files {
+                head: String::new(),
                 similar: crate::similar::find(&files, is_bulky),
                 files,
                 collapsed: Default::default(),
@@ -3231,8 +3350,8 @@ mod tests {
         assert_eq!(rows, [Summary, File(0), Hunk(0, 0), Hidden(0, 1, 2), File(1), Hunk(1, 0)]);
 
         // Bring the repeated ones back, and hide the other file.
-        view.update(cx, |view, cx| view.hide(0, 1..=2, false, cx));
-        view.update(cx, |view, cx| view.hide(1, 0..=0, true, cx));
+        view.update(cx, |view, cx| view.hide(0, 1..=2, "", false, cx));
+        view.update(cx, |view, cx| view.hide(1, 0..=0, "", true, cx));
         let (sights, rows) = state(&view, cx);
         assert_eq!(sights, [vec![Shown; 3], vec![Done]]);
         assert_eq!(rows, [Summary, File(0), Hunk(0, 0), Hunk(0, 1), Hunk(0, 2), File(1), Hidden(1, 0, 0)]);
@@ -3416,6 +3535,318 @@ mod tests {
                     assert_eq!((start, old_end), (old.len(), old.len()), "appending touches nothing");
                 }
             }
+        }
+    }
+
+    /// The files page with a real server behind it.
+    mod files_page {
+        // GPUI has a `test` as well, which would take the place of the usual one.
+        use core::prelude::v1::test;
+        use std::sync::{Arc, Mutex};
+
+        use super::super::*;
+        use crate::api::{Tokens, serve};
+
+        /// What the pull request of the test server looks like, and what was sent to it.
+        #[derive(Default)]
+        struct Pr {
+            /// Of the branch, and of the changes. The second one follows a moment later.
+            head: String,
+            diff_head: String,
+            diff: String,
+            comments: serde_json::Value,
+            sent: Vec<serde_json::Value>,
+        }
+
+        /// Answers like a Forgejo with one pull request.
+        fn server(pr: Arc<Mutex<Pr>>) -> String {
+            let time = "2026-12-28T00:00:00Z";
+            serve(move |request, sent| {
+                let mut pr = pr.lock().unwrap();
+                let path = request.split(' ').nth(1).unwrap().split('?').next().unwrap();
+                if request.starts_with("POST") {
+                    pr.sent.push(serde_json::from_slice(sent).unwrap());
+                    return serde_json::json!({ "id": 5 }).to_string();
+                }
+                if path.ends_with(".diff") {
+                    return pr.diff.clone();
+                }
+                let count = pr.comments.as_array().map_or(0, Vec::len);
+                let answer = match path.split_once("/repos/o/").unwrap().1.split_once('/') {
+                    // As when the target branch is gone.
+                    Some((_, "pulls/7/commits")) if pr.diff_head.is_empty() => return String::new(),
+                    Some((_, "pulls/7/commits")) => serde_json::json!([{ "sha": pr.diff_head }]),
+                    Some((_, "pulls/7")) => serde_json::json!({ "head": { "sha": pr.head }, "base": {} }),
+                    Some((_, "pulls/7/reviews/1/comments")) => pr.comments.clone(),
+                    Some((_, "pulls/7/reviews")) => {
+                        serde_json::json!([{ "id": 1, "user": {}, "state": "COMMENT", "comments_count": count }])
+                    }
+                    Some((_, "issues/7")) => serde_json::json!({
+                        "number": 7, "title": "T", "body": "B", "user": { "login": "ada" }, "state": "open",
+                        "comments": 0, "created_at": time, "updated_at": time, "pull_request": { "merged": false },
+                    }),
+                    Some((_, path)) if path.ends_with("timeline") || path.ends_with("reactions") => {
+                        serde_json::json!([])
+                    }
+                    _ => serde_json::json!({ "full_name": "o/r" }),
+                };
+                answer.to_string()
+            })
+        }
+
+        /// One changed line, in the file `f`.
+        fn change(line: u32, new: &str) -> String {
+            format!("diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -{line} +{line} @@\n-old\n+{new}\n")
+        }
+
+        /// The files page of a pull request whose line 20 was changed.
+        fn open<'a>(
+            repo: &str,
+            cx: &'a mut TestAppContext,
+        ) -> (Arc<Mutex<Pr>>, Entity<IssueView>, &'a mut VisualTestContext) {
+            cx.update(gpui_kit::init);
+            cx.executor().allow_parking();
+            let pr = Pr {
+                head: "one".into(),
+                diff_head: "one".into(),
+                diff: change(20, "first"),
+                ..Default::default()
+            };
+            let pr = Arc::new(Mutex::new(pr));
+            let base = server(pr.clone());
+            let tokens = Tokens { access: "x".into(), refresh: String::new(), expires: None };
+            let client = Arc::new(Client::new(base.clone(), base, tokens));
+            let subject = Subject { repo: repo.into(), number: 7, kind: Kind::Pull, ..Default::default() };
+            let (view, window) = cx.add_window_view(move |window, cx| {
+                IssueView::new(client, subject, "me".into(), Jump::Default, window, cx)
+            });
+            window.run_until_parked();
+            view.update(window, |view, cx| view.turn_to(Page::Files, cx));
+            window.run_until_parked();
+            assert_eq!(added(&view, window), ["first"]);
+            (pr, view, window)
+        }
+
+        fn added(view: &Entity<IssueView>, cx: &mut VisualTestContext) -> Vec<String> {
+            view.read_with(cx, |view, _| match &view.files {
+                Some(Ok(state)) => {
+                    let lines = state.files.iter().flat_map(|file| &file.hunks).flat_map(|hunk| &hunk.lines);
+                    lines.filter(|line| line.change == Change::Added).map(|line| line.text.clone()).collect()
+                }
+                _ => Vec::new(),
+            })
+        }
+
+        fn write(view: &Entity<IssueView>, line: Option<u32>, cx: &mut VisualTestContext) {
+            let line = line.map(|new| LineRef { path: "f".into(), new, old: 0 });
+            cx.update(|window, cx| view.update(cx, |view, cx| view.write_on_line(line, window, cx)));
+        }
+
+        fn type_in(input: Entity<TextareaState>, text: &str, cx: &mut VisualTestContext) {
+            cx.update(|window, cx| {
+                input.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx))
+            });
+        }
+
+        fn push(pr: &Arc<Mutex<Pr>>) {
+            let mut pr = pr.lock().unwrap();
+            (pr.head, pr.diff_head, pr.diff) = ("two".into(), "two".into(), change(25, "second"));
+        }
+
+        /// The new diff was on its way already when the comment was begun.
+        #[gpui_kit::test]
+        fn a_diff_never_changes_under_a_comment(cx: &mut TestAppContext) {
+            let (pr, view, window) = open("o/race", cx);
+            push(&pr);
+            view.update(window, |view, cx| view.load_files(cx));
+            write(&view, Some(20), window);
+            window.run_until_parked();
+            assert_eq!(added(&view, window), ["first"], "line 20 is of the first diff");
+            write(&view, None, window);
+            window.run_until_parked();
+            assert_eq!(added(&view, window), ["second"], "the new one comes as soon as it can");
+        }
+
+        #[gpui_kit::test]
+        fn another_theme_does_not_change_the_diff(cx: &mut TestAppContext) {
+            let (pr, view, window) = open("o/theme", cx);
+            write(&view, Some(20), window);
+            push(&pr);
+            view.update(window, |view, cx| view.theme_changed(cx));
+            window.run_until_parked();
+            assert_eq!(added(&view, window), ["first"]);
+        }
+
+        /// Somebody pushes, and then the comment or the verdict is sent.
+        #[gpui_kit::test]
+        fn a_review_names_the_commit_it_is_about(cx: &mut TestAppContext) {
+            let (pr, view, window) = open("o/commit", cx);
+            write(&view, Some(20), window);
+            push(&pr);
+            // The conversation knows the new commit already, the diff on screen is the old one.
+            view.update(window, |view, cx| view.refresh(cx));
+            window.run_until_parked();
+            let send = |what, cx: &mut VisualTestContext| {
+                cx.update(|window, cx| view.update(cx, |view, cx| view.send(what, window, cx)));
+                cx.run_until_parked();
+                pr.lock().unwrap().sent.pop().unwrap()
+            };
+            assert_eq!(send(Send::Approve, window)["commit_id"], "one");
+            type_in(view.read_with(window, |view, _| view.line_composer.clone()), "Why?", window);
+            let sent = send(Send::Line, window);
+            assert_eq!(
+                (&sent["commit_id"], &sent["comments"][0]["new_position"]),
+                (&"one".into(), &20.into())
+            );
+            assert_eq!(added(&view, window), ["second"]);
+            assert_eq!(send(Send::Approve, window)["commit_id"], "two");
+        }
+
+        /// The changes were read, and then something was pushed while the conversation is open.
+        #[gpui_kit::test]
+        fn an_approval_is_about_the_changes_that_were_read(cx: &mut TestAppContext) {
+            let (pr, view, window) = open("o/approve", cx);
+            view.update(window, |view, cx| view.turn_to(Page::Conversation, cx));
+            push(&pr);
+            view.update(window, |view, cx| view.refresh(cx));
+            window.run_until_parked();
+            window.update(|window, cx| view.update(cx, |view, cx| view.send(Send::Approve, window, cx)));
+            window.run_until_parked();
+            assert_eq!(pr.lock().unwrap().sent.pop().unwrap()["commit_id"], "one");
+        }
+
+        /// Somebody went back to the conversation before the newer changes were there.
+        #[gpui_kit::test]
+        fn changes_that_came_unseen_are_not_approved(cx: &mut TestAppContext) {
+            let (pr, view, window) = open("o/unseen", cx);
+            push(&pr);
+            view.update(window, |view, cx| {
+                view.load_files(cx);
+                view.turn_to(Page::Conversation, cx);
+            });
+            window.run_until_parked();
+            assert_eq!(added(&view, window), ["second"]);
+            assert_eq!(view.read_with(window, |view, _| view.seen()), "one");
+            view.update(window, |view, cx| view.turn_to(Page::Files, cx));
+            assert_eq!(view.read_with(window, |view, _| view.seen()), "two");
+        }
+
+        /// The branch has the new commit at once, and the changes of the pull request a moment later.
+        #[gpui_kit::test]
+        fn a_diff_that_came_too_early_is_read_again(cx: &mut TestAppContext) {
+            let (pr, view, window) = open("o/early", cx);
+            let wait = |cx: &mut VisualTestContext, seconds| {
+                cx.executor().advance_clock(std::time::Duration::from_secs(seconds));
+                cx.run_until_parked();
+            };
+            pr.lock().unwrap().head = "two".into();
+            view.update(window, |view, cx| view.refresh(cx));
+            window.run_until_parked();
+            // Twice still too early, and more news about the conversation in between.
+            wait(window, 1);
+            view.update(window, |view, cx| view.refresh(cx));
+            wait(window, 2);
+            assert_eq!(added(&view, window), ["first"]);
+            push(&pr);
+            wait(window, 4);
+            assert_eq!(added(&view, window), ["second"]);
+            // A closed pull request stays behind for good.
+            pr.lock().unwrap().head = "three".into();
+            view.update(window, |view, cx| view.refresh(cx));
+            window.run_until_parked();
+            (0..8).for_each(|_| wait(window, 20));
+            pr.lock().unwrap().diff = change(30, "third");
+            view.update(window, |view, cx| view.refresh(cx));
+            (0..4).for_each(|_| wait(window, 20));
+            assert_eq!(added(&view, window), ["second"], "read over and over");
+        }
+
+        #[gpui_kit::test]
+        fn the_changes_are_there_without_the_target_branch(cx: &mut TestAppContext) {
+            let (pr, view, window) = open("o/gone", cx);
+            push(&pr);
+            pr.lock().unwrap().diff_head.clear();
+            view.update(window, |view, cx| view.load_files(cx));
+            window.run_until_parked();
+            assert_eq!(added(&view, window), ["second"]);
+            // The newest commit that was known when it was asked for.
+            assert_eq!(view.read_with(window, |view, _| view.seen()), "one");
+        }
+
+        /// A click that was aimed at the diff before this one.
+        #[gpui_kit::test]
+        fn a_late_click_on_an_old_diff_does_nothing(cx: &mut TestAppContext) {
+            let (_pr, view, window) = open("o/late", cx);
+            view.update(window, |view, cx| {
+                view.hide(0, 1..=4, "one", true, cx);
+                view.hide(0, 0..=0, "zero", true, cx);
+                assert!(view.hidden.is_empty());
+                view.hide(0, 0..=0, "one", true, cx);
+                assert_eq!(view.hidden.len(), 1);
+            });
+        }
+
+        /// As Forgejo 17 answers: `position` is the line in the commit that wrote it, here 20, while it
+        /// is line 25 of the newest one.
+        #[gpui_kit::test]
+        fn a_comment_stands_at_the_code_it_is_about(cx: &mut TestAppContext) {
+            let (pr, view, window) = open("o/place", cx);
+            {
+                let mut pr = pr.lock().unwrap();
+                let same = |range: std::ops::Range<u32>| -> String {
+                    range.map(|n| format!(" line {n}\n")).collect()
+                };
+                pr.diff = format!(
+                    "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,3 +1,8 @@\n{}{}@@ -17,7 +22,7 @@\n{}-line 20\n+line 20 CHANGED\n{}",
+                    (0..5).map(|n| format!("+NEW {n}\n")).collect::<String>(),
+                    same(1..4),
+                    same(17..20),
+                    same(21..24),
+                );
+                pr.comments = serde_json::json!([{
+                    "id": 9, "path": "f", "position": 20, "original_position": 0, "body": "Why?",
+                    "user": { "login": "ada" }, "created_at": "2026-12-28T00:00:00Z", "pull_request_review_id": 1,
+                    "diff_hunk": "@@ -18,3 +23,3 @@\n line 18\n line 19\n-line 20\n+line 20 CHANGED",
+                }]);
+            }
+            view.update(window, |view, cx| {
+                view.refresh(cx);
+                view.load_files(cx);
+            });
+            window.run_until_parked();
+            view.read_with(window, |view, _| {
+                let state = view.files.as_ref().unwrap().as_ref().ok().unwrap();
+                assert_eq!(state.sights[0], [Sight::Shown, Sight::Pinned], "an open comment keeps its code");
+                let at =
+                    state.rows.iter().position(|row| matches!(row, DiffRow::Thread(_))).expect("no thread");
+                let DiffRow::Line(f, h, l) = state.rows[at - 1] else { panic!() };
+                assert_eq!(state.files[f].hunks[h].lines[l].text, "line 20 CHANGED");
+            });
+        }
+
+        /// Lines of the new file as in a hunk, and where a comment that quotes `hunk` stands in them.
+        #[test]
+        fn a_comment_moves_with_its_code_and_to_no_other() {
+            let at = |diff: &str, hunk: &str| {
+                let diff = format!("diff --git a/old b/f\n--- a/old\n+++ b/f\n{diff}");
+                let comment: ReviewComment = serde_json::from_value(serde_json::json!({
+                "id": 1, "path": "f", "position": 1, "created_at": "2026-12-28T00:00:00Z", "diff_hunk": hunk,
+            }))
+            .unwrap();
+                line_of(&diff::parse(&diff), &comment).new
+            };
+            let diff = "@@ -1,2 +1,5 @@\n a\n+b\n+}\n c\n+return;\n@@ -20,1 +22,3 @@\n+x\n+return;\n d";
+            assert_eq!(at(diff, "@@ -7,1 +7,2 @@\n a\n+b"), 2);
+            assert_eq!(at(diff, "@@ -7,1 +7,3 @@\n a\n+b\n+}"), 3);
+            // Its code is gone, and another bracket is not the same.
+            assert_eq!(at(diff, "@@ -7,1 +7,3 @@\n a\n+gone\n+}"), 0);
+            assert_eq!(at(diff, "@@ -7,1 +7,2 @@\n a\n+gone"), 0);
+            // There twice: the line before it decides, or the number.
+            assert_eq!(at(diff, "@@ -1,1 +1,3 @@\n a\n+x\n+return;"), 23);
+            assert_eq!(at(diff, "@@ -1,1 +22,2 @@\n+other\n+return;"), 23);
+            assert_eq!(at(diff, "@@ -1,1 +40,2 @@\n+other\n+return;"), 0);
+            // Forgejo quotes a moved file as if all of it was new.
+            assert_eq!(at(diff, "@@ -0,0 +1,4 @@\n+a\n+b\n+}\n+c"), 4);
         }
     }
 }
