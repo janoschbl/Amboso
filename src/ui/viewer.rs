@@ -248,6 +248,7 @@ impl Render for Viewer {
             }
             None => div().child(t("Lädt…", "Loading…")).into_any_element(),
         };
+        let stalled = playing.as_ref().and_then(|(state, ..)| state.stalled.clone());
         let bar = playing
             .filter(|(state, ..)| state.error.is_none())
             .map(|(state, seeking, _)| self.bar(&state, seeking, viewport.width, cx));
@@ -322,6 +323,49 @@ impl Render for Viewer {
                 cx.notify();
             }))
             .child(content)
+            .children(stalled.map(|why| {
+                div()
+                    .absolute()
+                    .bottom(px(2. * BAR_EDGE + BAR + 24.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        h_flex()
+                            .id("stalled")
+                            .max_w(bar_width(viewport.width))
+                            .px(px(14.))
+                            .py(px(8.))
+                            .gap(px(12.))
+                            .rounded(px(10.))
+                            .bg(rgba(0x20232bf2))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(div().min_w_0().truncate().child(format!(
+                                "{} {why}",
+                                t(
+                                    "Weiter ließ sich das Video nicht laden.",
+                                    "The rest of the video could not be loaded."
+                                )
+                            )))
+                            .child(
+                                div()
+                                    .id("go-on")
+                                    .flex_none()
+                                    .px(px(12.))
+                                    .py(px(4.))
+                                    .rounded(px(6.))
+                                    .bg(rgba(0xffffff1f))
+                                    .cursor_pointer()
+                                    .child(t("Nochmal versuchen", "Try again"))
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        if let Some(player) = this.player() {
+                                            player.toggle();
+                                        }
+                                    })),
+                            ),
+                    )
+            }))
             .children(bar)
             .child(
                 div()

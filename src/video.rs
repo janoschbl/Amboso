@@ -147,7 +147,10 @@ pub struct State {
     /// Quarter turns to the right that `size` and `frame` already have.
     turns: u8,
     pub sound_only: bool,
+    /// It does not play at all.
     pub error: Option<String>,
+    /// It played up to `time`, and the piece after that did not come. Going on from there may work.
+    pub stalled: Option<String>,
 }
 
 #[derive(Default)]
@@ -174,6 +177,9 @@ struct Shared {
     wake: Condvar,
     control: Mutex<Control>,
     notify: Mutex<mpsc::Sender<()>>,
+    /// Why the last piece of the file did not come. mpv tries again by itself, so this only matters
+    /// if it gives up.
+    missing: Mutex<Option<String>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -219,6 +225,7 @@ impl Player {
             wake: Condvar::new(),
             control: Mutex::new(Control { handle: null_mut(), quit: false }),
             notify: Mutex::new(notify),
+            missing: Mutex::default(),
         });
         let run = shared.clone();
         std::thread::spawn(move || {
@@ -244,8 +251,9 @@ impl Player {
     }
 
     pub fn toggle(&self) {
-        if self.state().ended {
-            self.seek(0.);
+        let state = self.state();
+        if state.ended {
+            self.seek(if state.stalled.is_some() { state.time } else { 0. });
             self.command(&["set", "pause", "no"]);
         } else {
             self.command(&["cycle", "pause"]);
@@ -257,10 +265,20 @@ impl Player {
     }
 
     pub fn seek(&self, seconds: f64) {
+        // What came last before the missing piece is cut off in the middle. mpv would keep it and show
+        // a broken picture from there on.
+        if self.state().stalled.is_some() {
+            self.command(&["drop-buffers"]);
+        }
         self.command(&["seek", &format!("{:.3}", seconds.max(0.)), "absolute+exact"]);
     }
 
     pub fn skip(&self, seconds: f64) {
+        let state = self.state();
+        if state.stalled.is_some() {
+            // Without its buffers mpv no longer knows where it was.
+            return self.seek(state.time + seconds);
+        }
         self.command(&["seek", &format!("{seconds:.3}"), "relative+exact"]);
     }
 
@@ -407,7 +425,8 @@ unsafe fn listen(mpv: &Mpv, handle: Handle, shared: &Shared) {
                     let end = event.data.cast::<c_int>();
                     if *end == END_FILE_ERROR {
                         let text = CStr::from_ptr((mpv.error_string)(*end.add(1))).to_string_lossy();
-                        shared.fail(format!("mpv: {text}"));
+                        let why = lock(&shared.missing).take();
+                        shared.fail(why.unwrap_or_else(|| format!("mpv: {text}")));
                     }
                 }
                 EVENT_FILE_LOADED => {
@@ -433,7 +452,15 @@ unsafe fn listen(mpv: &Mpv, handle: Handle, shared: &Shared) {
                         1 if known => shared.update(|state| state.time = number()),
                         2 => shared.update(|state| state.duration = number()),
                         3 => shared.update(|state| state.paused = flag()),
-                        4 => shared.update(|state| state.ended = flag()),
+                        // Without the next piece it looks like the end of the file to mpv.
+                        4 => {
+                            let why = lock(&shared.missing).clone().filter(|_| flag());
+                            shared.update(|state| {
+                                // The end itself may be there, after somebody went past the gap.
+                                let early = state.duration <= 0. || state.time + 1. < state.duration;
+                                (state.ended, state.stalled) = (flag(), why.filter(|_| early));
+                            });
+                        }
                         5 => shared.update(|state| state.muted = flag()),
                         id @ 6..=8 => {
                             match id {
@@ -534,6 +561,11 @@ fn fit((width, height): (u32, u32), room: (u32, u32)) -> (u32, u32) {
     (side(width), side(height))
 }
 
+/// How long to wait before a piece is asked for again. More tries are up to mpv and the user.
+const PAUSES: [Duration; 2] = [Duration::from_millis(300), Duration::from_millis(1200)];
+
+const PATIENCE: Duration = Duration::from_secs(10);
+
 struct Opener {
     fetch: Fetch,
     shared: Arc<Shared>,
@@ -561,7 +593,7 @@ impl Stream {
             if self.cancelled.load(Ordering::Relaxed) {
                 bail!("cancelled");
             }
-            let part = (self.fetch)(*at / PIECE * PIECE, PIECE)?;
+            let part = self.fetch_again(*at / PIECE * PIECE)?;
             anyhow::ensure!(holds(&part), "the server sent other bytes");
             if pieces.len() == PIECES {
                 pieces.pop_front();
@@ -576,6 +608,33 @@ impl Stream {
         out[..count].copy_from_slice(&rest[..count]);
         *at += count as u64;
         Ok(count)
+    }
+
+    /// One lost connection is no reason to stop. But a server that lets everybody wait gets no more
+    /// tries, or the video would stand still for minutes without a word.
+    fn fetch_again(&self, start: u64) -> Result<Part> {
+        let give_up = Instant::now() + PATIENCE;
+        let mut pauses = PAUSES.iter().take_while(|_| Instant::now() < give_up);
+        loop {
+            let error = match (self.fetch)(start, PIECE) {
+                Ok(part) => {
+                    *lock(&self.shared.missing) = None;
+                    return Ok(part);
+                }
+                Err(error) => error,
+            };
+            let Some(pause) = pauses.next() else {
+                *lock(&self.shared.missing) = Some(format!("{error:#}"));
+                return Err(error);
+            };
+            let end = Instant::now() + *pause;
+            while Instant::now() < end {
+                if self.cancelled.load(Ordering::Relaxed) {
+                    bail!("cancelled");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
     }
 }
 
@@ -618,7 +677,7 @@ unsafe extern "C" fn read_stream(cookie: *mut c_void, out: *mut c_char, length: 
         Ok(count) => count as i64,
         Err(error) => {
             if !stream.cancelled.load(Ordering::Relaxed) {
-                stream.shared.fail(format!("{error:#}"));
+                lock(&stream.shared.missing).get_or_insert_with(|| format!("{error:#}"));
             }
             -1
         }
@@ -696,6 +755,9 @@ fn first_frame(fetch: Fetch) -> Result<RgbaImage> {
         }
         if let Some(error) = &state.error {
             bail!("{error}");
+        }
+        if let Some(why) = &state.stalled {
+            bail!("{why}");
         }
         if state.sound_only {
             bail!("only sound");
@@ -967,5 +1029,93 @@ mod tests {
         assert_eq!(read(u64::MAX - 3, u64::MAX, u64::MAX - 2), Some(2));
         assert_eq!(read(0, 3, 1), Some(2));
         assert_eq!(read(0, 9, 1), Some(3));
+    }
+
+    /// Reads a file of four pieces from start to end, while `refused` says which requests fail.
+    fn read_all(refused: impl Fn(usize) -> bool + Send + Sync + 'static) -> (Result<usize>, Stream) {
+        let (bytes, asked) = (vec![7; 3 * PIECE as usize + 5], std::sync::atomic::AtomicUsize::new(0));
+        let inner = file(bytes, true);
+        let fetch: Fetch = Arc::new(move |start, length| {
+            anyhow::ensure!(!refused(asked.fetch_add(1, Ordering::Relaxed)), "connection lost");
+            inner(start, length)
+        });
+        let (player, _changes) = Player::start(Arc::new(|_, _| bail!("none")), (1, 1), true);
+        let first = Part { start: 0, total: 3 * PIECE + 5, bytes: vec![7; PIECE as usize] };
+        let stream = Stream {
+            fetch,
+            shared: player.shared.clone(),
+            total: first.total,
+            inner: Mutex::new((0, VecDeque::from([first]))),
+            cancelled: AtomicBool::new(false),
+        };
+        let (mut out, mut all) = (vec![0; 1_000_000], 0);
+        let result = loop {
+            match stream.read(&mut out) {
+                Ok(0) => break Ok(all),
+                Ok(count) => all += count,
+                Err(error) => break Err(error),
+            }
+        };
+        (result, stream)
+    }
+
+    #[test]
+    fn a_piece_that_does_not_come_is_asked_for_again() {
+        // The first request fails, then two in a row.
+        for refused in [(|n| n == 0) as fn(usize) -> bool, |n| n == 1 || n == 2] {
+            let (read, stream) = read_all(refused);
+            assert_eq!(read.unwrap(), 3 * PIECE as usize + 5);
+            assert!(lock(&stream.shared.missing).is_none());
+        }
+        let (read, stream) = read_all(|n| (1..4).contains(&n));
+        assert!(read.is_err());
+        assert!(lock(&stream.shared.missing).as_ref().unwrap().contains("connection lost"));
+        // It works again, and nobody complains any more.
+        assert!(stream.read(&mut [0; 10]).unwrap() > 0);
+        assert!(lock(&stream.shared.missing).is_none());
+    }
+
+    /// `AMBOSO_VIDEO=<file of more than 4 MB> cargo test goes_on -- --nocapture`
+    #[test]
+    fn goes_on_after_the_connection_was_lost() {
+        let Some(path) = std::env::var_os("AMBOSO_VIDEO") else { return };
+        let bytes = std::fs::read(path).unwrap();
+        let (inner, up) = (file(bytes.clone(), true), Arc::new(AtomicBool::new(false)));
+        let now = up.clone();
+        let fetch: Fetch = Arc::new(move |start, length| {
+            anyhow::ensure!(start == 0 || now.load(Ordering::Relaxed), "connection lost");
+            inner(start, length)
+        });
+        let (player, _changes) = Player::start(fetch, (320, 180), false);
+        player.command(&["set", "mute", "yes"]);
+        let state = wait(&player, "stalled", |state| state.stalled.is_some());
+        assert!(state.error.is_none() && state.frame.is_some() && state.time + 1. < state.duration);
+        up.store(true, Ordering::Relaxed);
+        player.toggle();
+        let from = state.time;
+        let state = wait(&player, "goes on", |state| state.stalled.is_none() && state.time > from + 1.);
+        println!("stalled at {from:.2}, now at {:.2} of {:.2}", state.time, state.duration);
+
+        // And it looks like one that never lost anything.
+        let (whole, _changes) = Player::start(file(bytes, true), (320, 180), false);
+        wait(&whole, "whole", |state| state.frame.is_some());
+        for player in [&player, &whole] {
+            player.command(&["set", "mute", "yes"]);
+            player.command(&["set", "pause", "yes"]);
+            player.seek(from + 1.);
+            wait(player, "paused", |state| state.paused && (state.time - from - 1.).abs() < 0.05);
+        }
+        // The picture comes a moment after the time. A broken one stays as it is.
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let [a, b] = [&player, &whole].map(|player| player.state().frame.unwrap());
+            let (a, b) = (a.as_bytes(0).unwrap(), b.as_bytes(0).unwrap());
+            let far = a.iter().zip(b).filter(|(a, b)| a.abs_diff(**b) > 8).count();
+            if far * 1000 < b.len() {
+                break;
+            }
+            assert!(Instant::now() < end, "{far} of {} bytes differ", b.len());
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
